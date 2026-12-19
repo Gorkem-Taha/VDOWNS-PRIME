@@ -34,13 +34,20 @@ function Read-Normalized([string]$Path) {
     return $t
 }
 
-$parts = foreach ($f in Get-ChildItem -Path (Join-Path $srcDir 'app') -Filter '*.ps1' | Sort-Object Name) {
+$rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar) + [System.IO.Path]::DirectorySeparatorChar
+$appFiles = @(Get-ChildItem -Path (Join-Path $srcDir 'app') -Filter '*.ps1')
+[Array]::Sort($appFiles, [System.Comparison[System.IO.FileInfo]]{ param($a, $b) [System.StringComparer]::Ordinal.Compare($a.Name, $b.Name) })
+
+$parts = foreach ($f in $appFiles) {
     $lines = (Read-Normalized $f.FullName) -split "`n"
     $out = foreach ($line in $lines) {
         if ($line -match '^#@include (\S+)$') {
             $rel = $Matches[1]
-            $inc = Join-Path $srcDir $rel
-            if (-not (Test-Path $inc)) { throw "$($f.Name): include not found: $rel" }
+            $inc = [System.IO.Path]::GetFullPath((Join-Path $srcDir $rel))
+            if (-not $inc.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "$($f.Name): include escapes repository root: $rel"
+            }
+            if (-not (Test-Path -LiteralPath $inc)) { throw "$($f.Name): include not found: $rel" }
             $body = Read-Normalized $inc
             if ($body -match "(?m)^'@") { throw "$rel contains a line starting with '@ and would end the here-string early" }
             $body
@@ -51,6 +58,10 @@ $parts = foreach ($f in Get-ChildItem -Path (Join-Path $srcDir 'app') -Filter '*
 $merged = ($parts -join "`n") + "`n"
 
 if ($Check) {
+    $rawBytes = [System.IO.File]::ReadAllBytes($target)
+    if ($rawBytes.Length -lt 3 -or $rawBytes[0] -ne 0xEF -or $rawBytes[1] -ne 0xBB -or $rawBytes[2] -ne 0xBF) {
+        throw "VDOWNS_PRIME.ps1 is missing the UTF-8 BOM. Run: pwsh ./tools/Merge-Source.ps1"
+    }
     $current = [System.IO.File]::ReadAllText($target, $utf8)
     if ($current.Length -gt 0 -and $current[0] -eq [char]0xFEFF) { $current = $current.Substring(1) }
     $current = $current -replace "`r`n", "`n"   # a Windows checkout may have converted LF to CRLF

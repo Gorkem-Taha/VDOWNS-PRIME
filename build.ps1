@@ -48,7 +48,7 @@ $catalog = Get-Content $appsJson -Raw -Encoding UTF8 | ConvertFrom-Json
 $ids = @(foreach ($cat in $catalog.PSObject.Properties) { foreach ($app in @($cat.Value)) { $app.Id } })
 $dupes = @($ids | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
 if ($dupes.Count) { throw "Duplicate package ids in apps.json: $($dupes -join ', ')" }
-$badIds = @($ids | Where-Object { $_ -notmatch '^[a-zA-Z0-9_\-\.\+]+$' })
+$badIds = @($ids | Where-Object { $_ -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_\-\.\+]*$' })
 if ($badIds.Count) { throw "Invalid package ids in apps.json: $($badIds -join ', ')" }
 $embedded = [regex]::Match((Get-Content $sourceScript -Raw -Encoding UTF8), "(?s)\`$script:DefaultAppsJson = @'\r?\n(.*?)\r?\n'@").Groups[1].Value | ConvertFrom-Json
 $embeddedIds = @(foreach ($cat in $embedded.PSObject.Properties) { foreach ($app in @($cat.Value)) { $app.Id } })
@@ -57,7 +57,14 @@ Write-Host "  -> $($ids.Count) packages, no duplicates, embedded copy in sync." 
 
 # 3. Syntax
 Write-Host "`n[3/5] Parsing PowerShell scripts..." -ForegroundColor Yellow
-foreach ($f in @($sourceScript, (Join-Path $rootDir "vdowns.ps1"), (Join-Path $rootDir "tools/Merge-Source.ps1"), $PSCommandPath)) {
+$scriptsToParse = @(
+    $sourceScript,
+    (Join-Path $rootDir "vdowns.ps1"),
+    (Join-Path $rootDir "tools/Merge-Source.ps1"),
+    (Join-Path $rootDir "tools/Invoke-Lint.ps1"),
+    $PSCommandPath
+) + @(Get-ChildItem (Join-Path $rootDir "src/lib") -Filter *.ps1 | ForEach-Object { $_.FullName })
+foreach ($f in $scriptsToParse) {
     $parseErrors = $null
     [void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$null, [ref]$parseErrors)
     if ($parseErrors) {
@@ -74,10 +81,20 @@ if ($SkipCompile) {
 
 # 4. Compile with a pinned ps2exe
 Write-Host "`n[4/5] Compiling VDOWNS_PRIME.exe with ps2exe $ps2exeVersion..." -ForegroundColor Yellow
-if (-not (Get-Module -ListAvailable -Name ps2exe | Where-Object { $_.Version -eq [version]$ps2exeVersion })) {
-    Install-Module -Name ps2exe -RequiredVersion $ps2exeVersion -Scope CurrentUser -Force
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$ps2exeMod = Get-Module -ListAvailable -Name ps2exe | Where-Object { $_.Version -eq [version]$ps2exeVersion } | Select-Object -First 1
+if (-not $ps2exeMod) {
+    Install-Module -Name ps2exe -RequiredVersion $ps2exeVersion -Repository PSGallery -Scope CurrentUser -Force
+    $ps2exeMod = Get-Module -ListAvailable -Name ps2exe | Where-Object { $_.Version -eq [version]$ps2exeVersion } | Select-Object -First 1
 }
-Import-Module ps2exe -RequiredVersion $ps2exeVersion -Force
+if (-not $ps2exeMod) { throw "ps2exe $ps2exeVersion could not be found after install." }
+foreach ($mf in @(Get-ChildItem -Path $ps2exeMod.ModuleBase -Include '*.ps1','*.psm1','*.psd1' -Recurse -File)) {
+    $sig = Get-AuthenticodeSignature -FilePath $mf.FullName
+    if ($sig.Status -notin @('Valid', 'NotSigned')) {
+        throw "ps2exe integrity check failed on $($mf.Name) ($($sig.Status))."
+    }
+}
+Import-Module $ps2exeMod.Path -Force
 
 $ps2exeParams = @{
     inputFile    = $sourceScript

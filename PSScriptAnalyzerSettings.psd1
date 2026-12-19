@@ -9,4 +9,10 @@
         # and PSWindowsUpdate scripts run in a child powershell.exe whose host output is streamed.
         'PSAvoidUsingWriteHost'
     )
+    Rules        = @{
+        PSUseCompatibleSyntax = @{
+            Enable         = $true
+            TargetVersions = @('5.1', '7.0')
+        }
+    }
 }

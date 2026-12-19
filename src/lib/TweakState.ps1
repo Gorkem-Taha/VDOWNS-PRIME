@@ -80,7 +80,7 @@ function Restore-VdTweakState([string]$TweakName) {
     $json = (Get-Item -Path $VdStateRoot).GetValue($TweakName)
     if (-not $json) { return $false }
     try {
-        $parsed = @($json | ConvertFrom-Json)
+        $parsed = $json | ConvertFrom-Json
     } catch {
         # Corrupted snapshot would otherwise lock Revert permanently; clear it and allow fallback Undo
         Remove-ItemProperty -Path $VdStateRoot -Name $TweakName -Force -ErrorAction SilentlyContinue

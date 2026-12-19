@@ -153,9 +153,15 @@ Describe 'Invoke-VdNative' {
 
     It 'quotes arguments with spaces, quotes, backslashes and empty strings' {
         if ($OnWindows) {
-            $r = Invoke-VdNative 'powershell.exe' @('-NoProfile', '-Command', 'param($a,$b,$c) "$a|$b|$c"', 'a b', 'C:\My Folder\', 'say "hi"') 'UTF8'
-            $r.ExitCode | Should -Be 0
-            $r.Output.Trim() | Should -Be 'a b|C:\My Folder\|say "hi"'
+            $tmpPs = Join-Path ([System.IO.Path]::GetTempPath()) ("vd_arg_" + [guid]::NewGuid().ToString('N') + '.ps1')
+            Set-Content -Path $tmpPs -Value 'param($a,$b,$c); "$a|$b|$c"' -Encoding ASCII
+            try {
+                $r = Invoke-VdNative 'powershell.exe' @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $tmpPs, 'a b', 'C:\My Folder\', 'say "hi"') 'UTF8'
+                $r.ExitCode | Should -Be 0
+                $r.Output.Trim() | Should -Be 'a b|C:\My Folder\|say "hi"'
+            } finally {
+                Remove-Item -LiteralPath $tmpPs -Force -ErrorAction SilentlyContinue
+            }
         } else {
             $r = Invoke-VdNative '/usr/bin/printf' @('%s|', 'a b', 'say "hi"', '') 'UTF8'
             $r.Output | Should -Be 'a b|say "hi"||'

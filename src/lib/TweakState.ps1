@@ -10,7 +10,9 @@ function Get-VdRegSnapshot([string]$Path, [string]$Name) {
             $snap.Exists = $true
             $snap.Kind = $key.GetValueKind($Name).ToString()
             $val = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames')
-            if ($val -is [byte[]] -or $snap.Kind -eq 'Binary') { $snap.Value = [Convert]::ToBase64String([byte[]]$val); $snap.IsBase64 = $true } else { $snap.Value = $val }
+            if ($val -is [byte[]] -or $snap.Kind -eq 'Binary') { $snap.Value = [Convert]::ToBase64String([byte[]]$val); $snap.IsBase64 = $true }
+            elseif ($snap.Kind -eq 'MultiString') { $snap.Value = @($val | ForEach-Object { [string]$_ }) }
+            else { $snap.Value = $val }
         }
     }
     $snap
@@ -22,7 +24,10 @@ function Restore-VdRegSnapshot($Snap) {
         if (-not (Test-Path -LiteralPath $Snap.Path)) { New-Item -Path $Snap.Path -Force | Out-Null }
         $v = $Snap.Value
         if ($Snap.IsBase64) { $v = [Convert]::FromBase64String($v) }
-        elseif ($Snap.Kind -eq 'MultiString') { $v = [string[]]@($v) }
+        elseif ($Snap.Kind -eq 'MultiString') {
+            if ($v -is [pscustomobject] -and $v.PSObject.Properties['value']) { $v = $v.value }
+            $v = [string[]]@($v)
+        }
         New-ItemProperty -LiteralPath $Snap.Path -Name $Snap.Name -Value $v -PropertyType $Snap.Kind -Force -ErrorAction Stop | Out-Null
     } elseif (Test-Path -LiteralPath $Snap.Path) {
         $key = Get-Item -LiteralPath $Snap.Path -ErrorAction SilentlyContinue

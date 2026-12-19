@@ -10,7 +10,7 @@ function Get-VdRegSnapshot([string]$Path, [string]$Name) {
             $snap.Exists = $true
             $snap.Kind = $key.GetValueKind($Name).ToString()
             $val = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames')
-            if ($val -is [byte[]]) { $snap.Value = [Convert]::ToBase64String($val); $snap.IsBase64 = $true } else { $snap.Value = $val }
+            if ($val -is [byte[]] -or $snap.Kind -eq 'Binary') { $snap.Value = [Convert]::ToBase64String([byte[]]$val); $snap.IsBase64 = $true } else { $snap.Value = $val }
         }
     }
     $snap

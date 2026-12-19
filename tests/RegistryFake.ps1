@@ -24,7 +24,7 @@ function Get-Item { param([Parameter(Position=0)]$Path, $LiteralPath)
     $o }
 function New-ItemProperty { param($Path, $LiteralPath, $Name, $Value, $PropertyType, [switch]$Force, $ErrorAction)
     $p = Norm $(if ($LiteralPath) { $LiteralPath } else { $Path }); if (-not $script:Reg.ContainsKey($p)) { throw "key missing $p" }
-    $v = switch ($PropertyType) { 'DWord' { [int]$Value } 'String' { [string]$Value } 'ExpandString' { [string]$Value } default { $Value } }
+    $v = switch ($PropertyType) { 'DWord' { [int]$Value } 'String' { [string]$Value } 'ExpandString' { [string]$Value } 'Binary' { ,([byte[]]$Value) } default { $Value } }
     $script:Reg[$p][$Name] = @{ Kind = $PropertyType; Value = $v } }
 function Set-ItemProperty { param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Name, [Parameter(Position=2)]$Value, $Type, [switch]$Force)
     $p = Norm $Path; if (-not $script:Reg.ContainsKey($p)) { throw "key missing $p" }

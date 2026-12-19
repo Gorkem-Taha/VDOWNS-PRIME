@@ -25,7 +25,7 @@ Describe 'WPF window' -Tag 'Windows' -Skip:(-not $CanRun) {
     }
 
     It 'has the styles the script looks up at runtime' {
-        foreach ($key in 'RoundedBtn', 'SubTabBtn', 'SidebarBtn') { $Window.FindResource($key) | Should -Not -BeNullOrEmpty }
+        foreach ($key in 'RoundedBtn', 'SubTabBtn', 'SidebarBtn', 'DarkComboBox') { $Window.FindResource($key) | Should -Not -BeNullOrEmpty }
     }
 }
 

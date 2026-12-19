@@ -4,7 +4,7 @@
 BeforeDiscovery {
     # -ForEach data is read during discovery, before any BeforeAll runs
     $RoundTrip = 'Show File Extensions', 'Show Hidden Files', "Launch to 'This PC'", 'Disable Sticky Keys',
-                 'Disable Telemetry', 'Enable Hibernate', 'Ultimate Performance', 'Classic Context Menu'
+                 'Disable Telemetry', 'Enable Hibernate', 'Ultimate Performance', 'Classic Context Menu', 'Disable Game DVR'
 }
 
 BeforeAll {
@@ -46,9 +46,9 @@ Describe 'Snapshot and exact revert' {
         Initialize-FakeMachine
         $script:Before = Get-VdFakeDump
         $names = 'Show File Extensions', 'Show Hidden Files', "Launch to 'This PC'", 'Disable Sticky Keys',
-                 'Disable Telemetry', 'Enable Hibernate', 'Ultimate Performance', 'Classic Context Menu'
+                 'Disable Telemetry', 'Enable Hibernate', 'Ultimate Performance', 'Classic Context Menu', 'Disable Game DVR'
         $targets = $AllTweaks | Where-Object { $_.Name -in $names }
-        $targets.Count | Should -Be 8
+        $targets.Count | Should -Be 9
         foreach ($round in 1, 2) {
             foreach ($t in $targets) { Save-VdTweakState $t.Name $t.State; $null = & ([scriptblock]::Create($t.Do.ToString())) }
         }
@@ -57,6 +57,7 @@ Describe 'Snapshot and exact revert' {
     It 'applied the tweaks' {
         $Reg[(Norm 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced')]['LaunchTo'].Value | Should -Be 1
         $Svc.DiagTrack | Should -Be 'Stopped'
+        $SvcScmStart.DiagTrack | Should -Be 4
         $Active | Should -Be $VdUltimatePlanGuid
     }
 
@@ -64,7 +65,7 @@ Describe 'Snapshot and exact revert' {
         @($Plans | Where-Object { $_ -eq $VdUltimatePlanGuid }).Count | Should -Be 1
     }
 
-    It 'restores <_> from its snapshot' -ForEach $RoundTrip {
+    It 'restores <_> from its snapshot (incl. SCM start type before Start-Service)' -ForEach $RoundTrip {
         Restore-VdTweakState $_ | Should -BeTrue
     }
 
@@ -73,11 +74,39 @@ Describe 'Snapshot and exact revert' {
         $Reg.Remove((Norm $VdStateRoot)); $Reg.Remove((Norm 'HKCU:\Software\VDOWNS'))
         Get-VdFakeDump | Should -Be $Before
         $Svc.DiagTrack | Should -Be 'Running'
+        $SvcScmStart.DiagTrack | Should -Be 2
         $Active | Should -Be '381b4222-f694-41f0-9685-ff5bb260df2e'
         $Plans | Should -Not -Contain $VdUltimatePlanGuid
     }
 
     It 'reports "no snapshot" so the caller can fall back to the generic undo' {
         Restore-VdTweakState 'Show File Extensions' | Should -BeFalse
+    }
+
+    It 'recovers gracefully from corrupted snapshot JSON instead of deadlocking Revert' {
+        New-Item $VdStateRoot
+        New-ItemProperty -Path $VdStateRoot -Name 'BrokenSnap' -Value '{not-valid-json' -PropertyType String
+        Restore-VdTweakState 'BrokenSnap' | Should -BeFalse
+        (Get-Item -Path $VdStateRoot).GetValueNames() | Should -Not -Contain 'BrokenSnap'
+    }
+
+    It 'round-trips Binary and MultiString registry values accurately' {
+        $k = 'HKCU:\Software\VDOWNS-TestTypes'
+        New-Item $k
+        New-ItemProperty -Path $k -Name 'BinVal' -Value ([byte[]]@(1, 2, 3, 255)) -PropertyType Binary
+        New-ItemProperty -Path $k -Name 'MultiVal' -Value ([string[]]@('alpha', 'beta')) -PropertyType MultiString
+        Save-VdTweakState 'TypeTest' @(@{ Reg = $k; Name = 'BinVal' }, @{ Reg = $k; Name = 'MultiVal' })
+        Remove-ItemProperty -Path $k -Name 'BinVal'
+        Remove-ItemProperty -Path $k -Name 'MultiVal'
+        Restore-VdTweakState 'TypeTest' | Should -BeTrue
+        ($Reg[(Norm $k)]['BinVal'].Value -join ',') | Should -Be '1,2,3,255'
+        ($Reg[(Norm $k)]['MultiVal'].Value -join ',') | Should -Be 'alpha,beta'
+    }
+
+    It 'succeeds with LASTEXITCODE 0 when Ultimate Performance plan was already deleted externally' {
+        Save-VdTweakState 'PlanGone' @(@{ PowerPlan = $true })
+        $global:LASTEXITCODE = 0
+        Restore-VdTweakState 'PlanGone' | Should -BeTrue
+        $LASTEXITCODE | Should -Be 0
     }
 }

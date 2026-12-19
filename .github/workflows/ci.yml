@@ -24,15 +24,15 @@ jobs:
           Install-Module -Name Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force
           Install-Module -Name PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
 
-      - name: Static analysis (PSScriptAnalyzer)
-        shell: pwsh
-        run: ./tools/Invoke-Lint.ps1
-
       - name: Source in sync + build checks
         shell: pwsh
         run: |
           ./tools/Merge-Source.ps1 -Check
           ./build.ps1 -SkipCompile
+
+      - name: Static analysis (PSScriptAnalyzer)
+        shell: pwsh
+        run: ./tools/Invoke-Lint.ps1
 
       - name: Pester
         shell: pwsh
@@ -80,13 +80,19 @@ jobs:
           VDOWNS_SMOKE_TEST: '1'
           VDOWNS_SMOKE_REPORT: ${{ runner.temp }}\smoke-ps1.txt
         run: |
+          $cat = Get-Content .\apps.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          $expectedApps = @(foreach ($pr in $cat.PSObject.Properties) { @($pr.Value) }).Count
+          $expectedChips = @($cat.PSObject.Properties).Count + 1
           $p = Start-Process powershell.exe -ArgumentList '-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$PWD\VDOWNS_PRIME.ps1" -PassThru
           if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force; throw 'App did not finish loading within 4 minutes (a dialog may be blocking).' }
+          if ($p.ExitCode -ne 0) { throw "Smoke test process exited with code $($p.ExitCode)." }
           if (-not (Test-Path $env:VDOWNS_SMOKE_REPORT)) { throw "No smoke report written (exit code $($p.ExitCode))." }
           Get-Content $env:VDOWNS_SMOKE_REPORT
           $first = Get-Content $env:VDOWNS_SMOKE_REPORT -TotalCount 1
           if ($first -notmatch '^SMOKE_OK') { throw $first }
-          if ($first -notmatch ' apps=96 ' -or $first -notmatch ' tweaks=19 ' -or $first -notmatch ' chips=8 ') { throw "UI not fully populated: $first" }
+          if ($first -notmatch " apps=$expectedApps " -or $first -notmatch ' tweaks=19 ' -or $first -notmatch " chips=$expectedChips " -or $first -notmatch ' features=4 ' -or $first -notmatch ' logErrors=0(\s|$)') {
+              throw "UI not fully populated or startup errors logged: $first"
+          }
 
       - name: Build exe (pinned ps2exe)
         shell: pwsh
@@ -99,13 +105,19 @@ jobs:
           VDOWNS_SMOKE_TEST: '1'
           VDOWNS_SMOKE_REPORT: ${{ runner.temp }}\smoke-exe.txt
         run: |
+          $cat = Get-Content .\apps.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          $expectedApps = @(foreach ($pr in $cat.PSObject.Properties) { @($pr.Value) }).Count
+          $expectedChips = @($cat.PSObject.Properties).Count + 1
           $p = Start-Process "$PWD\VDOWNS_PRIME.exe" -PassThru
           if (-not $p.WaitForExit(240000)) { Stop-Process -Id $p.Id -Force; throw 'Exe did not finish loading within 4 minutes (a dialog may be blocking).' }
+          if ($p.ExitCode -ne 0) { throw "Exe smoke test exited with code $($p.ExitCode)." }
           if (-not (Test-Path $env:VDOWNS_SMOKE_REPORT)) { throw "No smoke report written (exit code $($p.ExitCode))." }
           Get-Content $env:VDOWNS_SMOKE_REPORT
           $first = Get-Content $env:VDOWNS_SMOKE_REPORT -TotalCount 1
           if ($first -notmatch '^SMOKE_OK') { throw $first }
-          if ($first -notmatch ' apps=96 ' -or $first -notmatch ' tweaks=19 ') { throw "UI not fully populated: $first" }
+          if ($first -notmatch " apps=$expectedApps " -or $first -notmatch ' tweaks=19 ' -or $first -notmatch " chips=$expectedChips " -or $first -notmatch ' features=4 ' -or $first -notmatch ' logErrors=0(\s|$)') {
+              throw "UI not fully populated or startup errors logged: $first"
+          }
 
       - name: Upload test build
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

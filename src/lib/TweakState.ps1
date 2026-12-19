@@ -55,7 +55,7 @@ function Save-VdTweakState([string]$TweakName, $Spec) {
             @{ Type = 'Svc'; Name = $e.Svc; WasRunning = [bool]($svc -and $svc.Status -eq 'Running')
                Start = (Get-VdRegSnapshot $svcKey 'Start'); Delayed = (Get-VdRegSnapshot $svcKey 'DelayedAutostart') }
         } elseif ($e.Key) {
-            $subPath = Join-Path $e.Key 'InprocServer32'
+            $subPath = "$($e.Key.TrimEnd('\'))\InprocServer32"
             @{ Type = 'Key'; Path = $e.Key; Existed = [bool](Test-Path -LiteralPath $e.Key); SubExisted = [bool](Test-Path -LiteralPath $subPath) }
         } elseif ($e.Hibernate) {
             $pKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power'
@@ -105,7 +105,7 @@ function Restore-VdTweakState([string]$TweakName) {
                 if (-not $it.Existed -and (Test-Path -LiteralPath $it.Path)) {
                     Remove-Item -LiteralPath $it.Path -Recurse -Force -ErrorAction Stop
                 } elseif ($it.Existed -and $it.PSObject.Properties['SubExisted'] -and -not $it.SubExisted) {
-                    $subPath = Join-Path $it.Path 'InprocServer32'
+                    $subPath = "$($it.Path.TrimEnd('\'))\InprocServer32"
                     if (Test-Path -LiteralPath $subPath) { Remove-Item -LiteralPath $subPath -Recurse -Force -ErrorAction Stop }
                 }
             }

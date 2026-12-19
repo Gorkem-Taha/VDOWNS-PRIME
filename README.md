@@ -2,7 +2,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-00A8FF?style=for-the-badge&logo=windows)](https://github.com/Gorkem-Taha/VDOWNS-PRIME)
 [![Language](https://img.shields.io/badge/PowerShell%205.1%20%2B%20WPF-5391FE?style=for-the-badge&logo=powershell)](https://github.com/Gorkem-Taha/VDOWNS-PRIME)
-[![Version](https://img.shields.io/badge/Version-v3.4.0-2ECC71?style=for-the-badge)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v3.5.0-2ECC71?style=for-the-badge)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/License-MIT-F39C12?style=for-the-badge)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/Gorkem-Taha/VDOWNS-PRIME/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/Gorkem-Taha/VDOWNS-PRIME/actions/workflows/ci.yml)
 
@@ -21,14 +21,17 @@ third-party runtime or telemetry.
 ## Modules
 
 ### 📦 App Center
-- Curated catalog of 96 apps in 7 categories (`apps.json`), with search and category filter chips.
-- Batch install / uninstall with `winget` (exact IDs, silent, already-installed apps are detected
-  instead of reinstalled). Every catalog ID is checked against
+- Curated catalog in 7 categories (`apps.json`), with search (name, description, Winget ID) and
+  category filter chips.
+- Batch install / uninstall with `winget` (exact IDs, silent, already-installed and reboot-required
+  exit codes handled cleanly). Every catalog ID is checked against
   [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs).
-- **Add App** wizard: adds your own winget ID (validated) and an optional `http(s)` link to the catalog.
+- **Add App** wizard: adds your own winget ID (validated) and an optional `http(s)` link to
+  `%LOCALAPPDATA%\VDOWNS\custom-apps.json` (preserved across upgrades) and refreshes the UI live.
 - **Winget tab**: scan installed packages, search the winget repository, install/uninstall single
   packages, upgrade all, export/import winget package lists.
-- If `apps.json` is missing or corrupt, the built-in copy of the catalog is used and restored.
+- If `apps.json` is missing, the built-in copy is written to disk; if corrupted, it is backed up to
+  `apps.json.corrupt.<timestamp>.bak` before falling back to the built-in catalog.
 
 ### ⚡ System Tweaks (reversible)
 Privacy, interface and performance tweaks (telemetry service, advertising ID, dark mode, Explorer
@@ -67,12 +70,14 @@ Storage Sense, Ultimate Performance plan, SysMain, Game DVR, O&O ShutUp10, resto
 - **Health score**: a 0–100 indicator built from six configuration checks (telemetry service and
   policy, Game DVR, SysMain, restore points, hidden file extensions). It is a checklist, not a
   performance benchmark.
-- **Quick Boost**: restore point, then the recommended privacy/performance settings and a temp clean.
-- **DNS**: Cloudflare, Google, AdGuard or Quad9 (IPv4 + IPv6) on every active physical adapter,
-  reset to DHCP, and a background benchmark that measures real DNS lookups per resolver.
-- **Startup manager**: disables `Run` entries (HKCU, HKLM, HKLM 32-bit) by moving them to
-  `HKCU\Software\VDOWNS\DisabledStartupV2` together with their origin and value type; re-enabling
-  puts them back where they came from.
+- **Quick Boost**: restore point, then the recommended privacy/performance settings (with `TweakState`
+  snapshots so they can be reverted) and a symlink-safe temp clean.
+- **DNS**: Cloudflare, Google, AdGuard or Quad9 (IPv4 + IPv6 when enabled on the adapter) on active
+  physical adapters, reset to DHCP, and a background median-latency DNS lookup benchmark.
+- **Startup manager**: disables `Run` entries (HKCU, HKLM, HKLM 32-bit) by moving user entries to
+  `HKCU\Software\VDOWNS\DisabledStartupV2` and machine entries to
+  `HKLM\Software\VDOWNS\DisabledStartupV2` (with origin allow-list validation and `StartupApproved`
+  detection).
 
 ### 💾 Backup & Profiles
 - **Developer backup** (`.zip`): VS Code and Cursor user settings, VS Code extension list, `.gitconfig`,
@@ -91,8 +96,10 @@ Storage Sense, Ultimate Performance plan, SysMain, Game DVR, O&O ShutUp10, resto
 | Location | Purpose | Safe to delete? |
 | --- | --- | --- |
 | `HKCU\Software\VDOWNS\TweakState` | Original values for **Revert** | Yes, but Revert then falls back to generic defaults |
-| `HKCU\Software\VDOWNS\DisabledStartupV2` | Disabled startup entries | Only after re-enabling what you need |
+| `HKCU\Software\VDOWNS\DisabledStartupV2` | Disabled per-user startup entries | Only after re-enabling what you need |
+| `HKLM\Software\VDOWNS\DisabledStartupV2` | Disabled machine-wide startup entries | Only after re-enabling what you need |
 | `HKCU\Software\VDOWNS\DisabledStartup` | Disabled startup entries from v3.3.x | Same as above |
+| `%LOCALAPPDATA%\VDOWNS\custom-apps.json` | Custom apps added via Add App wizard | Only if you no longer need them |
 | `%LOCALAPPDATA%\VDOWNS\PreRestore_*` | Your files from before a backup restore | Yes, once you are happy with the restore |
 | Power plan `c4e0702f-b217-4220-b268-5cbd645bac82` | Ultimate Performance copy | Revert removes it |
 
@@ -165,7 +172,8 @@ directly, but it is developed as separate files under `src/`:
 # 1. edit files under src/ (or apps.json)
 # 2. regenerate the single-file script
 pwsh ./tools/Merge-Source.ps1
-# 3. run the tests (Pester 5.7.1) and the linter (PSScriptAnalyzer 1.25.0)
+# 3. run the tests (Pester 5.7.1 — import explicitly on Windows PowerShell 5.1) and the linter
+Import-Module Pester -RequiredVersion 5.7.1
 Invoke-Pester ./tests
 ./tools/Invoke-Lint.ps1
 ```

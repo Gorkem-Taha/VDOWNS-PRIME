@@ -8,7 +8,7 @@
     { "Name": "Opera GX", "Id": "Opera.OperaGX", "Desc": "Gaming Browser", "Url": "https://opera.com/gx" },
     { "Name": "Cloudflare Warp", "Id": "Cloudflare.Warp", "Desc": "VPN and DNS Utility", "Url": "https://1.1.1.1" },
     { "Name": "Proton VPN", "Id": "Proton.ProtonVPN", "Desc": "Secure VPN Service", "Url": "https://protonvpn.com" },
-    { "Name": "WhatsApp", "Id": "9NKSQGP7F2NH", "Desc": "Messaging App (Microsoft Store)", "Url": "https://whatsapp.com" },
+    { "Name": "WhatsApp", "Id": "9NKSQGP7F2NH", "Desc": "Messaging App (Microsoft Store)", "Url": "https://whatsapp.com", "Source": "msstore" },
     { "Name": "Telegram", "Id": "Telegram.TelegramDesktop", "Desc": "Fast & Secure Messaging", "Url": "https://desktop.telegram.org" },
     { "Name": "Discord", "Id": "Discord.Discord", "Desc": "Voice & Text Chat", "Url": "https://discord.com" },
     { "Name": "Signal", "Id": "OpenWhisperSystems.Signal", "Desc": "Encrypted Messenger", "Url": "https://signal.org" },
@@ -46,7 +46,7 @@
     { "Name": "TeamViewer", "Id": "TeamViewer.TeamViewer", "Desc": "Remote Support", "Url": "https://teamviewer.com" }
   ],
   "Creativity & Design": [
-    { "Name": "GIMP", "Id": "GIMP.GIMP", "Desc": "Free Photoshop Alternative", "Url": "https://gimp.org" },
+    { "Name": "GIMP", "Id": "GIMP.GIMP.3", "Desc": "Free Photoshop Alternative (v3)", "Url": "https://gimp.org" },
     { "Name": "Paint.NET", "Id": "dotPDN.PaintDotNet", "Desc": "Simple Image Editor", "Url": "https://getpaint.net" },
     { "Name": "Inkscape", "Id": "Inkscape.Inkscape", "Desc": "Vector Graphics Editor", "Url": "https://inkscape.org" },
     { "Name": "Blender", "Id": "BlenderFoundation.Blender", "Desc": "3D Modeling Suite", "Url": "https://blender.org" },
@@ -79,7 +79,7 @@
     { "Name": "HWiNFO", "Id": "REALiX.HWiNFO", "Desc": "Hardware Monitoring", "Url": "https://hwinfo.com" },
     { "Name": "Process Explorer", "Id": "Microsoft.Sysinternals.ProcessExplorer", "Desc": "Advanced Task Manager", "Url": "https://learn.microsoft.com/sysinternals/downloads/process-explorer" },
     { "Name": "ShareX", "Id": "ShareX.ShareX", "Desc": "Screenshot and Recording Tool", "Url": "https://getsharex.com" },
-    { "Name": "UniGetUI", "Id": "Devolutions.UniGetUI", "Desc": "GUI for Winget", "Url": "https://github.com/marticliment/UniGetUI" }
+    { "Name": "UniGetUI", "Id": "Devolutions.UniGetUI", "Desc": "GUI for Winget", "Url": "https://github.com/Devolutions/UniGetUI" }
   ],
   "Multimedia & Gaming": [
     { "Name": "VLC", "Id": "VideoLAN.VLC", "Desc": "Universal Video Player", "Url": "https://videolan.org" },
@@ -102,11 +102,10 @@
     { "Name": "EarTrumpet", "Id": "File-New-Project.EarTrumpet", "Desc": "Advanced Volume Control", "Url": "https://eartrumpet.app" }
   ],
   "Runtimes (Essential)": [
-    { "Name": ".NET 6 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.6", "Desc": "Required for many apps", "Url": "https://dotnet.microsoft.com" },
-    { "Name": ".NET 7 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.7", "Desc": "Required for newer apps", "Url": "https://dotnet.microsoft.com" },
-    { "Name": ".NET 8 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.8", "Desc": "Latest LTS Runtime", "Url": "https://dotnet.microsoft.com" },
+    { "Name": ".NET 8 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.8", "Desc": "LTS Desktop Runtime", "Url": "https://dotnet.microsoft.com" },
+    { "Name": ".NET 10 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.10", "Desc": "Latest LTS Desktop Runtime", "Url": "https://dotnet.microsoft.com" },
     { "Name": "VC++ Redist 2015-2022", "Id": "Microsoft.VCRedist.2015+.x64", "Desc": "Critical for games/apps", "Url": "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist" },
-    { "Name": "Java Runtime (JRE)", "Id": "Oracle.JavaRuntimeEnvironment", "Desc": "Java applications runner", "Url": "https://java.com" },
+    { "Name": "Java 21 JRE (Temurin)", "Id": "EclipseAdoptium.Temurin.21.JRE", "Desc": "Open-source LTS Java Runtime", "Url": "https://adoptium.net" },
     { "Name": "DirectX Web Runtime", "Id": "Microsoft.DirectX", "Desc": "Older Game Support", "Url": "https://microsoft.com/download/details.aspx?id=35" }
   ]
 }

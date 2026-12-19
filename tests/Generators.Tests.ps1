@@ -10,7 +10,7 @@ BeforeAll {
 
 Describe 'Unattended setup script generator' {
     BeforeAll {
-        $script:TweakList = foreach ($t in $essentialTweaks + $uiTweaks + $perfTweaks) { @{ Check = (New-Check $true); Do = $t.Do; Name = $t.Name } }
+        $script:TweakList = foreach ($t in $essentialTweaks + $uiTweaks + $perfTweaks) { @{ Check = (New-Check $true); Do = $t.Do; Name = $t.Name; State = $t.State } }
         $script:DebloatList = foreach ($k in $bloatItems.Keys) { @{ Check = (New-Check $true); Pat = $bloatItems[$k][0]; Name = $k } }
         $script:InstallList = @(
             @{ Check = (New-Check $true); Id = 'Notepad++.Notepad++' },
@@ -29,6 +29,10 @@ Describe 'Unattended setup script generator' {
         [void][System.Management.Automation.Language.Parser]::ParseInput($Generated, [ref]$null, [ref]$errors)
         $errors | Should -BeNullOrEmpty
     }
+    It 'enables TLS 1.2 and creates missing parent registry keys for tweaks' {
+        $Generated | Should -Match 'SecurityProtocolType\]::Tls12'
+        $Generated | Should -Match 'New-Item -Path ''HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo'''
+    }
     It 'emits every selected tweak in its own try block' {
         $ast = [System.Management.Automation.Language.Parser]::ParseInput($Generated, [ref]$null, [ref]$null)
         @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] }, $true)).Count | Should -BeGreaterOrEqual 19
@@ -37,9 +41,11 @@ Describe 'Unattended setup script generator' {
         $Generated | Should -Match ([regex]::Escape('Join-Path $env:TEMP'))
         $Generated | Should -Match ([regex]::Escape('Start-Process -FilePath $exe'))
     }
-    It 'uses real AppX patterns, not display labels' {
-        $Generated | Should -Match "'\*BingNews\*'"
+    It 'uses exact AppX package patterns, not display labels' {
+        $Generated | Should -Match "'Microsoft\.BingNews'"
         $Generated | Should -Not -Match 'News, Weather & Money'
+        $Generated | Should -Not -Match "'\*Teams\*'"
+        $Generated | Should -Not -Match "'\*Wallet\*'"
     }
     It 'exports only selected apps, safely quoted' {
         $Generated | Should -Match "'O''Brien\.Test'"
@@ -49,18 +55,20 @@ Describe 'Unattended setup script generator' {
 }
 
 Describe 'Windows features script' {
-    It 'enables WSL 2 with Virtual Machine Platform and parses' {
+    It 'enables WSL 2 with Virtual Machine Platform, sets exit codes, and parses' {
         $script:FeatureList = @(
             @{ Check = (New-Check $true); WinName = 'Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform' },
             @{ Check = (New-Check $true); WinName = 'NetFx3' },
             @{ Check = (New-Check $false); WinName = 'Microsoft-Hyper-V-All' }
         )
         $fm = [regex]::Match($text, '(?s)(\$names = @\(\$script:FeatureList.*?\n"@)')
+        $fm.Success | Should -BeTrue
         . ([scriptblock]::Create(($fm.Groups[1].Value -replace '(?m)^\s*if \(\$names\.Count -eq 0\).*$', '')))
         $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseInput($featureScript, [ref]$null, [ref]$errors)
         $errors | Should -BeNullOrEmpty
         $featureScript | Should -Match "@\('Microsoft-Windows-Subsystem-Linux', 'VirtualMachinePlatform', 'NetFx3'\)"
+        $featureScript | Should -Match 'exit 3010'
     }
 }
 
@@ -78,13 +86,13 @@ Describe 'App Center filter (category chips + search)' {
         function New-Vis { [pscustomobject]@{ Visibility = 'Visible' } }
         $script:searchBox = [pscustomobject]@{ Text = '' }
         $script:InstallList = @(
-            @{ Name = 'Firefox'; Id = 'Mozilla.Firefox'; Category = 'Internet & Comms'; Card = (New-Vis) },
-            @{ Name = 'Brave'; Id = 'Brave.Brave'; Category = 'Internet & Comms'; Card = (New-Vis) },
-            @{ Name = 'VS Code'; Id = 'Microsoft.VisualStudioCode'; Category = 'Development'; Card = (New-Vis) },
-            @{ Name = 'Steam'; Id = 'Valve.Steam'; Category = 'Multimedia & Gaming'; Card = (New-Vis) }
+            @{ Name = 'Firefox'; Id = 'Mozilla.Firefox'; Desc = 'Open source browser'; Category = 'Internet & Comms'; Card = (New-Vis) },
+            @{ Name = 'Inkscape'; Id = 'Inkscape.Inkscape'; Desc = 'Vector Graphics Editor'; Category = 'Creativity & Design'; Card = (New-Vis) },
+            @{ Name = 'VS Code'; Id = 'Microsoft.VisualStudioCode'; Desc = 'Code Editor'; Category = 'Development'; Card = (New-Vis) },
+            @{ Name = 'Steam'; Id = 'Valve.Steam'; Desc = 'Gaming Platform'; Category = 'Multimedia & Gaming'; Card = (New-Vis) }
         )
         $script:CategorySections = [ordered]@{}
-        foreach ($c in 'Internet & Comms', 'Development', 'Multimedia & Gaming') { $script:CategorySections[$c] = @{ Header = (New-Vis); Panel = (New-Vis) } }
+        foreach ($c in 'Internet & Comms', 'Creativity & Design', 'Development', 'Multimedia & Gaming') { $script:CategorySections[$c] = @{ Header = (New-Vis); Panel = (New-Vis) } }
         function Get-Visible { (@($script:InstallList | Where-Object { $_.Card.Visibility -eq 'Visible' } | ForEach-Object { $_.Name })) -join ',' }
     }
 
@@ -93,10 +101,22 @@ Describe 'App Center filter (category chips + search)' {
         Get-Visible | Should -Be 'VS Code'
         $CategorySections['Internet & Comms'].Header.Visibility | Should -Be 'Collapsed'
     }
-    It 'search also matches package ids and hides empty sections' {
+    It 'search also matches package ids and descriptions and hides empty sections' {
         $script:ActiveCategory = 'All'; $searchBox.Text = 'mozilla'; Update-AppFilter
         Get-Visible | Should -Be 'Firefox'
+        $searchBox.Text = 'vector'; Update-AppFilter
+        Get-Visible | Should -Be 'Inkscape'
         $CategorySections['Development'].Panel.Visibility | Should -Be 'Collapsed'
+    }
+    It 'matches uppercase I with lowercase i even under Turkish (tr-TR) culture' {
+        $prev = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('tr-TR')
+            $script:ActiveCategory = 'All'; $searchBox.Text = 'ink'; Update-AppFilter
+            Get-Visible | Should -Be 'Inkscape'
+        } finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $prev
+        }
     }
     It 'combines category and search' {
         $script:ActiveCategory = 'Development'; $searchBox.Text = 'steam'; Update-AppFilter
@@ -104,6 +124,6 @@ Describe 'App Center filter (category chips + search)' {
     }
     It 'All + empty search shows everything' {
         $script:ActiveCategory = 'All'; $searchBox.Text = ''; Update-AppFilter
-        Get-Visible | Should -Be 'Firefox,Brave,VS Code,Steam'
+        Get-Visible | Should -Be 'Firefox,Inkscape,VS Code,Steam'
     }
 }

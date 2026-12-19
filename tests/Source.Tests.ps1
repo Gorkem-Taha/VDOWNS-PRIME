@@ -13,16 +13,19 @@ Describe 'Generated script' {
         ($b[0], $b[1], $b[2]) -join ',' | Should -Be '239,187,191'
     }
 
-    It 'parses: <_>' -ForEach @('VDOWNS_PRIME.ps1', 'build.ps1', 'vdowns.ps1', 'tools/Merge-Source.ps1') {
+    It 'parses: <_>' -ForEach @('VDOWNS_PRIME.ps1', 'build.ps1', 'vdowns.ps1', 'tools/Merge-Source.ps1', 'tools/Invoke-Lint.ps1') {
         $errors = $null
         [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot $_), [ref]$null, [ref]$errors)
         $errors | Should -BeNullOrEmpty
     }
 
-    It 'every src/lib file parses on its own: <_>' -ForEach @(Get-ChildItem (Join-Path (Split-Path $PSScriptRoot -Parent) 'src/lib') -Filter *.ps1 | ForEach-Object Name) {
+    It 'every src/lib file parses on its own and stays ASCII-only: <_>' -ForEach @(Get-ChildItem (Join-Path (Split-Path $PSScriptRoot -Parent) 'src/lib') -Filter *.ps1 | ForEach-Object Name) {
+        $libPath = Join-Path $SrcRoot "lib/$_"
         $errors = $null
-        [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $SrcRoot "lib/$_"), [ref]$null, [ref]$errors)
+        [void][System.Management.Automation.Language.Parser]::ParseFile($libPath, [ref]$null, [ref]$errors)
         $errors | Should -BeNullOrEmpty
+        $bytes = [System.IO.File]::ReadAllBytes($libPath)
+        @($bytes | Where-Object { $_ -gt 127 }).Count | Should -Be 0
     }
 }
 
@@ -34,7 +37,7 @@ Describe 'XAML' {
     }
 
     It 'has no named element the script never uses' {
-        $unused = Get-VdXamlNames -ExcludeTemplates | Where-Object { $_ -ne 'wingetProgressBar' } |
+        $unused = Get-VdXamlNames -ExcludeTemplates |
             Where-Object { ([regex]::Matches($text, "\b$_\b")).Count -le 1 }
         $unused | Should -BeNullOrEmpty
     }
@@ -71,10 +74,17 @@ Describe 'Code rules' {
     It 'has no -SkipPublisherCheck in the app' {
         $text | Should -Not -Match 'SkipPublisherCheck'
     }
-    It 'verifies OO ShutUp10 and PSWindowsUpdate signatures' {
+    It 'verifies OO ShutUp10 and PSWindowsUpdate signatures (incl. .ps1xml)' {
         $text | Should -Match 'Get-AuthenticodeSignature -FilePath \$exe'
         $text | Should -Match '\[version\]"2\.2\.1\.5"'
         $text | Should -Match 'SignerCertificate\.Subject -notmatch "Michal Gajda"'
+        $text | Should -Match '\.ps1xml'
+    }
+    It 'enforces allow-list validation on Startup Manager restore paths' {
+        $text | Should -Match 'StartupAllowedPaths -notcontains \$dest'
+    }
+    It 'never runs bare Remove-Item on $env:TEMP\*' {
+        $text | Should -Not -Match 'Remove-Item\s+"\$env:TEMP\\\*"'
     }
     It 'Disk Cleanup allow-list never includes user or recovery data' {
         $block = [regex]::Match($text, '(?s)\$safeHandlers = @\((.*?)\)').Groups[1].Value
@@ -85,8 +95,8 @@ Describe 'Code rules' {
         $text | Should -Not -Match 'Expand-Archive -Path \$srcZip'
         $text | Should -Match 'Unsafe path in archive'
     }
-    It 'web links and wizard URLs are http(s) only' {
-        ([regex]::Matches($text, [regex]::Escape("'^https?://[^\s""]+$'"))).Count | Should -BeGreaterOrEqual 2
+    It 'web links and wizard URLs use strict Test-VdHttpUrl validation' {
+        ([regex]::Matches($text, '\bTest-VdHttpUrl\b')).Count | Should -BeGreaterOrEqual 3
     }
 }
 
@@ -96,13 +106,16 @@ Describe 'Version and release plumbing' {
     }
     It 'defines the version once' {
         $version | Should -Match '^\d+\.\d+\.\d+$'
-        ($text -replace '(?m)^\s*#.*$', '') | Should -Not -Match 'v3\.\d+\.\d+'
+        ($text -replace '(?m)^\s*#.*$', '') | Should -Not -Match 'v\d+\.\d+\.\d+'
     }
-    It 'CHANGELOG has an entry for the version' {
-        Get-Content (Join-Path $RepoRoot 'CHANGELOG.md') -Raw | Should -Match "\[$([regex]::Escape($version))\]"
+    It 'CHANGELOG has a dated entry for the version' {
+        Get-Content (Join-Path $RepoRoot 'CHANGELOG.md') -Raw | Should -Match "(?m)^## \[$([regex]::Escape($version))\] - \d{4}-\d{2}-\d{2}\r?$"
     }
     It 'README badge shows the version' {
-        Get-Content (Join-Path $RepoRoot 'README.md') -Raw | Should -Match "v$([regex]::Escape($version))"
+        Get-Content (Join-Path $RepoRoot 'README.md') -Raw | Should -Match "Version-v$([regex]::Escape($version))-"
+    }
+    It 'LICENSE starts cleanly with MIT License (no markdown fence)' {
+        (Get-Content (Join-Path $RepoRoot 'LICENSE') -TotalCount 1) | Should -Be 'MIT License'
     }
     It 'pins every GitHub Action to a commit SHA: <_>' -ForEach @(Get-ChildItem (Join-Path (Split-Path $PSScriptRoot -Parent) '.github/workflows') -Filter *.yml | ForEach-Object Name) {
         $wf = Get-Content (Join-Path $RepoRoot ".github/workflows/$_") -Raw

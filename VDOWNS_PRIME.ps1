@@ -159,7 +159,7 @@ try {
     Background="#0D1117"
     Foreground="#E6EDF3"
     FontFamily="Segoe UI"
-    MinWidth="980" MinHeight="680">
+    MinWidth="840" MinHeight="560">
 
     <Window.Resources>
 
@@ -187,6 +187,10 @@ try {
                                 <Setter TargetName="bd" Property="Background" Value="#161B22"/>
                                 <Setter Property="Foreground" Value="#E6EDF3"/>
                             </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#58A6FF"/>
+                                <Setter TargetName="bd" Property="BorderThickness" Value="1"/>
+                            </Trigger>
                             <Trigger Property="Tag" Value="Active">
                                 <Setter TargetName="bd" Property="Background" Value="#1C2128"/>
                                 <Setter TargetName="activeIndicator" Property="Visibility" Value="Visible"/>
@@ -209,9 +213,9 @@ try {
                     <ControlTemplate TargetType="Button">
                         <Grid>
                             <Border x:Name="bg" Background="{TemplateBinding Background}"
-                                    CornerRadius="8" Padding="{TemplateBinding Padding}"/>
+                                    CornerRadius="8"/>
                             <Border x:Name="hoverOverlay" Background="White" CornerRadius="8" Opacity="0"/>
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
+                            <ContentPresenter x:Name="cp" HorizontalAlignment="Center" VerticalAlignment="Center"
                                               Margin="{TemplateBinding Padding}"/>
                         </Grid>
                         <ControlTemplate.Triggers>
@@ -221,8 +225,13 @@ try {
                             <Trigger Property="IsPressed" Value="True">
                                 <Setter TargetName="hoverOverlay" Property="Opacity" Value="0.2"/>
                             </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="bg" Property="BorderBrush" Value="#58A6FF"/>
+                                <Setter TargetName="bg" Property="BorderThickness" Value="1.5"/>
+                            </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
                                 <Setter TargetName="bg" Property="Opacity" Value="0.4"/>
+                                <Setter TargetName="cp" Property="Opacity" Value="0.55"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -253,12 +262,74 @@ try {
                                 <Setter Property="Foreground" Value="#E6EDF3"/>
                                 <Setter TargetName="bd" Property="BorderBrush" Value="#58A6FF"/>
                             </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="bd" Property="BorderBrush" Value="#58A6FF"/>
+                            </Trigger>
                             <Trigger Property="Tag" Value="Active">
                                 <Setter TargetName="bd" Property="Background" Value="#1F6FEB"/>
                                 <Setter Property="Foreground" Value="White"/>
                                 <Setter TargetName="bd" Property="BorderBrush" Value="#58A6FF"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <!-- DARK COMBOBOX (overrides Aero2 light chrome and popup) -->
+        <Style x:Key="DarkComboBox" TargetType="ComboBox">
+            <Setter Property="Background" Value="#21262D"/>
+            <Setter Property="Foreground" Value="#E6EDF3"/>
+            <Setter Property="BorderBrush" Value="#30363D"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="10,4"/>
+            <Setter Property="ItemContainerStyle">
+                <Setter.Value>
+                    <Style TargetType="ComboBoxItem">
+                        <Setter Property="Background" Value="#161B22"/>
+                        <Setter Property="Foreground" Value="#E6EDF3"/>
+                        <Setter Property="Padding" Value="10,6"/>
+                        <Style.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter Property="Background" Value="#1F6FEB"/>
+                                <Setter Property="Foreground" Value="White"/>
+                            </Trigger>
+                        </Style.Triggers>
+                    </Style>
+                </Setter.Value>
+            </Setter>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ComboBox">
+                        <Grid>
+                            <ToggleButton x:Name="ToggleButton" Focusable="False" ClickMode="Press"
+                                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                                <ToggleButton.Template>
+                                    <ControlTemplate TargetType="ToggleButton">
+                                        <Border x:Name="Border" Background="#21262D" BorderBrush="#30363D" BorderThickness="1" CornerRadius="6">
+                                            <Path HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,10,0"
+                                                  Fill="#8B949E" Data="M0,0 L4,4 L8,0 Z"/>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Border" Property="BorderBrush" Value="#58A6FF"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </ToggleButton.Template>
+                            </ToggleButton>
+                            <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}"
+                                              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                              Margin="10,0,28,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+                            <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="Slide">
+                                <Border MinWidth="{TemplateBinding ActualWidth}" MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                                        Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="6" Margin="0,2,0,0">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <ItemsPresenter/>
+                                    </ScrollViewer>
+                                </Border>
+                            </Popup>
+                        </Grid>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
@@ -303,15 +374,6 @@ try {
                                     <Path Data="M3 4a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H4a1 1 0 01-1-1V4zm8 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1V4zM3 12a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1H4a1 1 0 01-1-1v-4zm8 0a1 1 0 011-1h4a1 1 0 011 1v4a1 1 0 01-1 1h-4a1 1 0 01-1-1v-4z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
                                 </Viewbox>
                                 <TextBlock Text="Applications" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </Button>
-
-                        <Button x:Name="btnMenuWinget" Style="{StaticResource SidebarBtn}" Visibility="Collapsed">
-                            <StackPanel Orientation="Horizontal">
-                                <Viewbox Width="16" Height="16" Margin="0,0,10,0">
-                                    <Path Data="M8 1a1 1 0 00-.5.13L1.5 4.38A1 1 0 001 5.25v5.5a1 1 0 00.5.87l6 3.25a1 1 0 001 0l6-3.25a1 1 0 00.5-.87v-5.5a1 1 0 00-.5-.87L8.5 1.13A1 1 0 008 1zM2.5 5.5l5.5-3 5.5 3-5.5 3-5.5-3zm6 4.14l5.5-3v4.72l-5.5 2.98V9.64zm-1 0v4.72l-5.5-2.98V6.64l5.5 3z" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
-                                </Viewbox>
-                                <TextBlock Text="Winget Manager" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
 
@@ -366,8 +428,12 @@ try {
                 <Border Grid.Row="2" Background="#161B22" CornerRadius="8" BorderBrush="#21262D" BorderThickness="1" Margin="10,4" Padding="10,8">
                     <StackPanel>
                         <Grid Margin="0,0,0,4">
-                            <TextBlock x:Name="lblOsInfo" Text="Windows 11 x64" Foreground="#8B949E" FontSize="10" FontWeight="SemiBold" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/>
-                            <TextBlock Text="● LIVE" FontSize="9" FontWeight="Bold" Foreground="#3FB950" HorizontalAlignment="Right"/>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="lblOsInfo" Grid.Column="0" Text="Windows 11 x64" Foreground="#8B949E" FontSize="10" FontWeight="SemiBold" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="0,0,6,0"/>
+                            <TextBlock Grid.Column="1" Text="● LIVE" FontSize="9" FontWeight="Bold" Foreground="#3FB950"/>
                         </Grid>
 
                         <!-- CPU Load -->
@@ -455,7 +521,7 @@ try {
 
                 <!-- Sub-Tab Switcher -->
                 <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,12">
-                    <Button x:Name="btnTabCurated" Content="📦 Curated Catalog (96 Apps)" Style="{StaticResource SubTabBtn}" Tag="Active"/>
+                    <Button x:Name="btnTabCurated" Content="📦 Curated Catalog" Style="{StaticResource SubTabBtn}" Tag="Active"/>
                     <Button x:Name="btnTabWinget" Content="⚡ Winget Store &amp; Installed" Style="{StaticResource SubTabBtn}"/>
                 </StackPanel>
 
@@ -488,7 +554,7 @@ try {
                                     <TextBox x:Name="searchBox" Background="Transparent" Foreground="#E6EDF3"
                                              BorderThickness="0" FontSize="13" Padding="12,7" CaretBrush="#E6EDF3"/>
                                 </Border>
-                                <TextBlock x:Name="searchPlaceholder" Text="  🔍  Search 96 software packages by name, keyword, or Winget ID..."
+                                <TextBlock x:Name="searchPlaceholder" Text="  🔍  Search software packages by name, keyword, or Winget ID..."
                                            Foreground="#484F58" FontSize="12" VerticalAlignment="Center"
                                            Margin="12,0" IsHitTestVisible="False"/>
                             </Grid>
@@ -583,16 +649,13 @@ try {
                                 BorderBrush="#30363D" BorderThickness="1">
                             <StackPanel>
                                 <TextBlock x:Name="wingetProgressText" Text="Loading Winget Data..." Foreground="#E6EDF3" FontSize="13" FontWeight="SemiBold" Margin="0,0,0,6"/>
-                                <ProgressBar x:Name="wingetProgressBar" Height="6" IsIndeterminate="True"
+                                <ProgressBar Height="6" IsIndeterminate="True"
                                              Foreground="#58A6FF" Background="#21262D" BorderThickness="0"/>
                             </StackPanel>
                         </Border>
                     </Grid>
                 </Grid>
             </Grid>
-
-            <!-- Backwards-compatibility dummy placeholder -->
-            <Grid x:Name="pageWinget" Visibility="Collapsed"/>
 
             <!-- ===== PAGE: SYSTEM TWEAKS ===== -->
             <Grid x:Name="pageTweaks" Grid.Row="1" Margin="25,16,25,12" Visibility="Collapsed">
@@ -645,8 +708,12 @@ try {
                         <Border Background="#161B22" CornerRadius="8" BorderBrush="#30363D" BorderThickness="1" Padding="16" Margin="0,14,0,0">
                             <StackPanel>
                                 <Grid Margin="0,0,0,8">
-                                    <TextBlock Text="Windows Startup Programs" FontSize="15" FontWeight="SemiBold" Foreground="#A855F7"/>
-                                    <Button x:Name="btnScanStartup" Content="🔄 Scan Startup Items" HorizontalAlignment="Right" Background="#21262D" Foreground="#E6EDF3" FontSize="11" FontWeight="SemiBold" Padding="12,4" Style="{StaticResource RoundedBtn}"/>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Windows Startup Programs" FontSize="15" FontWeight="SemiBold" Foreground="#A855F7" VerticalAlignment="Center"/>
+                                    <Button x:Name="btnScanStartup" Grid.Column="1" Content="🔄 Scan Startup Items" Background="#21262D" Foreground="#E6EDF3" FontSize="11" FontWeight="SemiBold" Padding="12,4" Style="{StaticResource RoundedBtn}"/>
                                 </Grid>
                                 <TextBlock Text="Manage background applications that launch automatically when Windows boots." Foreground="#8B949E" FontSize="11.5" Margin="0,0,0,10"/>
                                 <ScrollViewer MaxHeight="220" VerticalScrollBarVisibility="Auto" Margin="0,0,0,10">
@@ -793,8 +860,12 @@ try {
                         <Border Background="#161B22" CornerRadius="8" BorderBrush="#30363D" BorderThickness="1" Padding="16" Margin="0,12,0,0">
                             <StackPanel>
                                 <Grid Margin="0,0,0,8">
-                                    <TextBlock Text="DNS Optimizer &amp; Latency Benchmark" FontSize="15" FontWeight="SemiBold" Foreground="#22D3EE"/>
-                                    <TextBlock x:Name="lblActiveDnsAdapter" Text="Active Adapter: Detecting..." Foreground="#8B949E" FontSize="11" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="DNS Optimizer &amp; Latency Benchmark" FontSize="15" FontWeight="SemiBold" Foreground="#22D3EE" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="lblActiveDnsAdapter" Grid.Column="1" Text="Active Adapter: Detecting..." Foreground="#8B949E" FontSize="11" VerticalAlignment="Center" Margin="8,0,0,0"/>
                                 </Grid>
                                 <TextBlock Text="Switch your DNS provider to reduce latency and eliminate tracking." Foreground="#8B949E" FontSize="11.5" Margin="0,0,0,10"/>
                                 <Grid Margin="0,0,0,10">
@@ -803,7 +874,7 @@ try {
                                         <ColumnDefinition Width="10"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
-                                    <ComboBox x:Name="cbDnsProvider" Grid.Column="0" Height="34" Background="#21262D" Foreground="#E6EDF3" FontSize="12.5" VerticalContentAlignment="Center" Padding="8,0"/>
+                                    <ComboBox x:Name="cbDnsProvider" Grid.Column="0" Height="34" FontSize="12.5" VerticalContentAlignment="Center" Style="{StaticResource DarkComboBox}"/>
                                     <Button x:Name="btnApplyDns" Grid.Column="2" Content="Apply DNS Provider" Background="#238636" FontSize="12.5" Padding="0,9" Style="{StaticResource RoundedBtn}"/>
                                 </Grid>
                                 <Grid>
@@ -986,7 +1057,7 @@ $script:DefaultAppsJson = @'
     { "Name": "Opera GX", "Id": "Opera.OperaGX", "Desc": "Gaming Browser", "Url": "https://opera.com/gx" },
     { "Name": "Cloudflare Warp", "Id": "Cloudflare.Warp", "Desc": "VPN and DNS Utility", "Url": "https://1.1.1.1" },
     { "Name": "Proton VPN", "Id": "Proton.ProtonVPN", "Desc": "Secure VPN Service", "Url": "https://protonvpn.com" },
-    { "Name": "WhatsApp", "Id": "9NKSQGP7F2NH", "Desc": "Messaging App (Microsoft Store)", "Url": "https://whatsapp.com" },
+    { "Name": "WhatsApp", "Id": "9NKSQGP7F2NH", "Desc": "Messaging App (Microsoft Store)", "Url": "https://whatsapp.com", "Source": "msstore" },
     { "Name": "Telegram", "Id": "Telegram.TelegramDesktop", "Desc": "Fast & Secure Messaging", "Url": "https://desktop.telegram.org" },
     { "Name": "Discord", "Id": "Discord.Discord", "Desc": "Voice & Text Chat", "Url": "https://discord.com" },
     { "Name": "Signal", "Id": "OpenWhisperSystems.Signal", "Desc": "Encrypted Messenger", "Url": "https://signal.org" },
@@ -1024,7 +1095,7 @@ $script:DefaultAppsJson = @'
     { "Name": "TeamViewer", "Id": "TeamViewer.TeamViewer", "Desc": "Remote Support", "Url": "https://teamviewer.com" }
   ],
   "Creativity & Design": [
-    { "Name": "GIMP", "Id": "GIMP.GIMP", "Desc": "Free Photoshop Alternative", "Url": "https://gimp.org" },
+    { "Name": "GIMP", "Id": "GIMP.GIMP.3", "Desc": "Free Photoshop Alternative (v3)", "Url": "https://gimp.org" },
     { "Name": "Paint.NET", "Id": "dotPDN.PaintDotNet", "Desc": "Simple Image Editor", "Url": "https://getpaint.net" },
     { "Name": "Inkscape", "Id": "Inkscape.Inkscape", "Desc": "Vector Graphics Editor", "Url": "https://inkscape.org" },
     { "Name": "Blender", "Id": "BlenderFoundation.Blender", "Desc": "3D Modeling Suite", "Url": "https://blender.org" },
@@ -1057,7 +1128,7 @@ $script:DefaultAppsJson = @'
     { "Name": "HWiNFO", "Id": "REALiX.HWiNFO", "Desc": "Hardware Monitoring", "Url": "https://hwinfo.com" },
     { "Name": "Process Explorer", "Id": "Microsoft.Sysinternals.ProcessExplorer", "Desc": "Advanced Task Manager", "Url": "https://learn.microsoft.com/sysinternals/downloads/process-explorer" },
     { "Name": "ShareX", "Id": "ShareX.ShareX", "Desc": "Screenshot and Recording Tool", "Url": "https://getsharex.com" },
-    { "Name": "UniGetUI", "Id": "Devolutions.UniGetUI", "Desc": "GUI for Winget", "Url": "https://github.com/marticliment/UniGetUI" }
+    { "Name": "UniGetUI", "Id": "Devolutions.UniGetUI", "Desc": "GUI for Winget", "Url": "https://github.com/Devolutions/UniGetUI" }
   ],
   "Multimedia & Gaming": [
     { "Name": "VLC", "Id": "VideoLAN.VLC", "Desc": "Universal Video Player", "Url": "https://videolan.org" },
@@ -1080,11 +1151,10 @@ $script:DefaultAppsJson = @'
     { "Name": "EarTrumpet", "Id": "File-New-Project.EarTrumpet", "Desc": "Advanced Volume Control", "Url": "https://eartrumpet.app" }
   ],
   "Runtimes (Essential)": [
-    { "Name": ".NET 6 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.6", "Desc": "Required for many apps", "Url": "https://dotnet.microsoft.com" },
-    { "Name": ".NET 7 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.7", "Desc": "Required for newer apps", "Url": "https://dotnet.microsoft.com" },
-    { "Name": ".NET 8 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.8", "Desc": "Latest LTS Runtime", "Url": "https://dotnet.microsoft.com" },
+    { "Name": ".NET 8 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.8", "Desc": "LTS Desktop Runtime", "Url": "https://dotnet.microsoft.com" },
+    { "Name": ".NET 10 Desktop", "Id": "Microsoft.DotNet.DesktopRuntime.10", "Desc": "Latest LTS Desktop Runtime", "Url": "https://dotnet.microsoft.com" },
     { "Name": "VC++ Redist 2015-2022", "Id": "Microsoft.VCRedist.2015+.x64", "Desc": "Critical for games/apps", "Url": "https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist" },
-    { "Name": "Java Runtime (JRE)", "Id": "Oracle.JavaRuntimeEnvironment", "Desc": "Java applications runner", "Url": "https://java.com" },
+    { "Name": "Java 21 JRE (Temurin)", "Id": "EclipseAdoptium.Temurin.21.JRE", "Desc": "Open-source LTS Java Runtime", "Url": "https://adoptium.net" },
     { "Name": "DirectX Web Runtime", "Id": "Microsoft.DirectX", "Desc": "Older Game Support", "Url": "https://microsoft.com/download/details.aspx?id=35" }
   ]
 }
@@ -1401,7 +1471,7 @@ function Save-VdTweakState([string]$TweakName, $Spec) {
             @{ Type = 'Svc'; Name = $e.Svc; WasRunning = [bool]($svc -and $svc.Status -eq 'Running')
                Start = (Get-VdRegSnapshot $svcKey 'Start'); Delayed = (Get-VdRegSnapshot $svcKey 'DelayedAutostart') }
         } elseif ($e.Key) {
-            $subPath = Join-Path $e.Key 'InprocServer32'
+            $subPath = "$($e.Key.TrimEnd('\'))\InprocServer32"
             @{ Type = 'Key'; Path = $e.Key; Existed = [bool](Test-Path -LiteralPath $e.Key); SubExisted = [bool](Test-Path -LiteralPath $subPath) }
         } elseif ($e.Hibernate) {
             $pKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power'
@@ -1451,7 +1521,7 @@ function Restore-VdTweakState([string]$TweakName) {
                 if (-not $it.Existed -and (Test-Path -LiteralPath $it.Path)) {
                     Remove-Item -LiteralPath $it.Path -Recurse -Force -ErrorAction Stop
                 } elseif ($it.Existed -and $it.PSObject.Properties['SubExisted'] -and -not $it.SubExisted) {
-                    $subPath = Join-Path $it.Path 'InprocServer32'
+                    $subPath = "$($it.Path.TrimEnd('\'))\InprocServer32"
                     if (Test-Path -LiteralPath $subPath) { Remove-Item -LiteralPath $subPath -Recurse -Force -ErrorAction Stop }
                 }
             }

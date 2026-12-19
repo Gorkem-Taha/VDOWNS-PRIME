@@ -2949,8 +2949,6 @@ function Add-TweakGroup {
     $group.Child = $innerStack
     if ($tweakContainer) { [void]$tweakContainer.Children.Add($group) }
 }
-# Tweak state library ($script:TweakStateLib) is loaded early in 20-core-helpers.ps1 so
-# every Start-VdTask runspace (including Quick Boost and Tweaks) shares the same snapshot engine.
 # The OO ShutUp10 binary only runs if Windows reports a valid Authenticode signature from O&O Software.
 $essentialTweaks = @(
     @{Name="Create Restore Point"; Tag="Essential"; NeedsExplorerRestart=$false;

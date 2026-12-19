@@ -1,205 +1,233 @@
-# ⚡ VDOWNS PRIME | Windows System Architect
+# VDOWNS PRIME
 
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-00A8FF?style=for-the-badge&logo=windows)](https://github.com/Gorkem-Taha/VDOWNS-PRIME)
-[![Language](https://img.shields.io/badge/PowerShell%205.1%20%2B%20WPF-5391FE?style=for-the-badge&logo=powershell)](https://github.com/Gorkem-Taha/VDOWNS-PRIME)
-[![Version](https://img.shields.io/badge/Version-v3.5.0-2ECC71?style=for-the-badge)](CHANGELOG.md)
-[![License](https://img.shields.io/badge/License-MIT-F39C12?style=for-the-badge)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/Gorkem-Taha/VDOWNS-PRIME/ci.yml?branch=main&style=for-the-badge&label=CI)](https://github.com/Gorkem-Taha/VDOWNS-PRIME/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/Gorkem-Taha/VDOWNS-PRIME/ci.yml?branch=main&label=CI)](https://github.com/Gorkem-Taha/VDOWNS-PRIME/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/Version-v3.5.0-2f81f7)](CHANGELOG.md)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20x64-0078d4)](#requirements)
+[![License](https://img.shields.io/badge/License-MIT-3fb950)](LICENSE)
 
-VDOWNS PRIME is a portable Windows 10/11 post-install tool written in PowerShell with a WPF interface.
-It installs software through **winget**, applies **reversible** system tweaks, removes pre-installed
-Store apps, runs repair tools with live output, and backs up developer configuration — without any
-third-party runtime or telemetry.
+Portable Windows 10/11 post-install and system configuration utility written in PowerShell and WPF.
+It manages software through `winget`, applies snapshot-backed reversible system tweaks, removes
+pre-installed Store packages, runs Windows repair utilities with live output, and backs up
+developer environments without external runtimes or telemetry.
 
 > [!WARNING]
-> VDOWNS PRIME runs as Administrator and changes the registry, services, power plans and installed
-> apps. Read what each module does below, create a restore point first, and test on a non-critical
-> machine before using it on your daily system.
+> VDOWNS PRIME runs as Administrator and modifies the Windows Registry, services, power schemes,
+> network DNS settings, and installed packages. Review each module before applying changes, create
+> a System Restore Point first, and verify on a test system if you have strict machine policies.
 
 ---
 
-## Modules
+## Requirements
 
-### 📦 App Center
-- Curated catalog in 7 categories (`apps.json`), with search (name, description, Winget ID) and
-  category filter chips.
-- Batch install / uninstall with `winget` (exact IDs, silent, already-installed and reboot-required
-  exit codes handled cleanly). Every catalog ID is checked against
-  [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs).
-- **Add App** wizard: adds your own winget ID (validated) and an optional `http(s)` link to
-  `%LOCALAPPDATA%\VDOWNS\custom-apps.json` (preserved across upgrades) and refreshes the UI live.
-- **Winget tab**: scan installed packages, search the winget repository, install/uninstall single
-  packages, upgrade all, export/import winget package lists.
-- If `apps.json` is missing, the built-in copy is written to disk; if corrupted, it is backed up to
-  `apps.json.corrupt.<timestamp>.bak` before falling back to the built-in catalog.
-
-### ⚡ System Tweaks (reversible)
-Privacy, interface and performance tweaks (telemetry service, advertising ID, dark mode, Explorer
-options, classic context menu, taskbar alignment, clipboard history, Sticky Keys, hibernate,
-Storage Sense, Ultimate Performance plan, SysMain, Game DVR, O&O ShutUp10, restore point).
-
-- Before a tweak is applied for the first time, every registry value, service start mode,
-  hibernate state and active power plan it touches is saved to `HKCU\Software\VDOWNS\TweakState`.
-- **Revert** restores exactly that state (including "value did not exist") and removes the snapshot.
-- Failures are reported as failures in the activity log.
-- O&O ShutUp10 is downloaded fresh and only started if its Authenticode signature is valid and
-  issued to O&O Software.
-
-### 🧩 Features & Maintenance
-- Enable Hyper-V, WSL 2 (incl. Virtual Machine Platform), Windows Sandbox and .NET 3.5 in a
-  background process with live output.
-- **Deep Clean** runs Disk Cleanup for a safe allow-list of categories (temp files, caches, logs,
-  crash dumps, Delivery Optimization, superseded updates). It never selects Downloads, the Recycle
-  Bin, previous Windows installations, Windows ESD files ("Reset this PC") or language packs.
-
-### 🛡️ Debloater
-- Removes selected pre-installed Store apps for the current user; optionally also the provisioned
-  copies so they do not come back for new user accounts.
-- "Select Recommended" picks a conservative default set; removal is not reversible from the app
-  (reinstall from the Microsoft Store if needed).
-
-### 🔄 Update & Repair
-- `winget upgrade --all`, Microsoft Store updates, Windows updates and driver-only updates via
-  [PSWindowsUpdate](https://www.powershellgallery.com/packages/PSWindowsUpdate) **2.2.1.5**
-  (pinned version, Authenticode-verified before it is loaded).
-- SFC, DISM RestoreHealth, network stack reset and a Windows Update component reset, all with live
-  output and exit codes.
-- Pause Windows Update for 35 days / resume.
-
-### 🏆 Health score, DNS and startup
-- **Health score**: a 0–100 indicator built from six configuration checks (telemetry service and
-  policy, Game DVR, SysMain, restore points, hidden file extensions). It is a checklist, not a
-  performance benchmark.
-- **Quick Boost**: restore point, then the recommended privacy/performance settings (with `TweakState`
-  snapshots so they can be reverted) and a symlink-safe temp clean.
-- **DNS**: Cloudflare, Google, AdGuard or Quad9 (IPv4 + IPv6 when enabled on the adapter) on active
-  physical adapters, reset to DHCP, and a background median-latency DNS lookup benchmark.
-- **Startup manager**: disables `Run` entries (HKCU, HKLM, HKLM 32-bit) by moving user entries to
-  `HKCU\Software\VDOWNS\DisabledStartupV2` and machine entries to
-  `HKLM\Software\VDOWNS\DisabledStartupV2` (with origin allow-list validation and `StartupApproved`
-  detection).
-
-### 💾 Backup & Profiles
-- **Developer backup** (`.zip`): VS Code and Cursor user settings, VS Code extension list, `.gitconfig`,
-  PowerShell 5.1/7 profiles, Windows Terminal settings, Notepad++ settings, SSH `config` (keys are
-  never included).
-- **Restore** shows what will be overwritten, rejects archives with unsafe paths, and first copies
-  your current files to `%LOCALAPPDATA%\VDOWNS\PreRestore_<date>`.
-- **Profiles** (`.vdowns`): save/load your selection of apps, tweaks and debloat items.
-- **Unattended script**: export the current selection as a self-elevating `.ps1` that installs the
-  apps, applies exactly the selected tweaks and removes the selected packages on a fresh machine.
+- Windows 10 (build 19041+) or Windows 11, x64
+- Administrator privileges (the script and executable self-elevate into an STA session)
+- Windows PowerShell 5.1 (built-in) or PowerShell 7+
+- [App Installer (`winget`)](https://github.com/microsoft/winget-cli/releases) for the App Center and Winget Manager tabs
 
 ---
 
-## What VDOWNS PRIME leaves on your system
+## Download and Verify
 
-| Location | Purpose | Safe to delete? |
-| --- | --- | --- |
-| `HKCU\Software\VDOWNS\TweakState` | Original values for **Revert** | Yes, but Revert then falls back to generic defaults |
-| `HKCU\Software\VDOWNS\DisabledStartupV2` | Disabled per-user startup entries | Only after re-enabling what you need |
-| `HKLM\Software\VDOWNS\DisabledStartupV2` | Disabled machine-wide startup entries | Only after re-enabling what you need |
-| `HKCU\Software\VDOWNS\DisabledStartup` | Disabled startup entries from v3.3.x | Same as above |
-| `%LOCALAPPDATA%\VDOWNS\custom-apps.json` | Custom apps added via Add App wizard | Only if you no longer need them |
-| `%LOCALAPPDATA%\VDOWNS\PreRestore_*` | Your files from before a backup restore | Yes, once you are happy with the restore |
-| Power plan `c4e0702f-b217-4220-b268-5cbd645bac82` | Ultimate Performance copy | Revert removes it |
-
----
-
-## Download and run
-
-1. Download `VDOWNS_PRIME.exe`, `apps.json` and `SHA256SUMS` from
-   [Releases](https://github.com/Gorkem-Taha/VDOWNS-PRIME/releases) into one folder.
-2. Verify the download:
+1. Download `VDOWNS_PRIME.exe`, `apps.json`, and `SHA256SUMS` from [GitHub Releases](https://github.com/Gorkem-Taha/VDOWNS-PRIME/releases) into the same folder.
+2. Verify the SHA-256 checksums before running:
    ```powershell
    Get-FileHash .\VDOWNS_PRIME.exe, .\apps.json -Algorithm SHA256
    Get-Content .\SHA256SUMS
    ```
-   The hashes must match. The exe is built by GitHub Actions from the tagged source and is not
-   code-signed, so SmartScreen will warn about an unknown publisher.
-3. Run `VDOWNS_PRIME.exe` (it requests Administrator rights).
+3. Run `VDOWNS_PRIME.exe`.
 
-**Or run the script directly** (Windows PowerShell 5.1):
+The executable is compiled by GitHub Actions directly from the tagged commit after the full Linux
+and Windows test suites and smoke tests pass. It is not Authenticode-signed, so Windows SmartScreen
+will display an unknown-publisher prompt.
+
+### Running from Source (`.ps1`)
+
+If you prefer inspecting and running the script directly instead of the compiled executable:
+
 ```powershell
 Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
 .\VDOWNS_PRIME.ps1
 ```
 
-**Requirements:** Windows 10 (19041+) or Windows 11 x64, winget (App Installer) for the App Center,
-Administrator rights.
+---
+
+## Capabilities
+
+### App Center & Winget Manager
+- **Curated catalog (`apps.json`):** 95 packages across 7 categories (`Internet & Comms`,
+  `Development`, `Office & Productivity`, `Creativity & Design`, `Utilities & Tools`,
+  `Multimedia & Gaming`, `Runtimes (Essential)`). Every package ID is verified against
+  `microsoft/winget-pkgs`.
+- **Search & filtering:** Category filter chips and culture-invariant search across app name,
+  description, and Winget ID.
+- **Batch install / uninstall:** Runs `winget` with exact IDs (`-e`), `--silent`,
+  `--disable-interactivity`, and optional per-package source (`msstore` for Store packages).
+  Distinguishes already-installed, update-not-applicable, reboot-required (`3010`/`1641`), and
+  not-installed exit codes; logs error output snippets on failure.
+- **Custom apps:** The *Add App* dialog validates package IDs and `http(s)` URLs, stores user
+  entries atomically in `%LOCALAPPDATA%\VDOWNS\custom-apps.json` (preserved across upgrades), and
+  reloads the catalog immediately. If `apps.json` on disk is corrupted, it is backed up to
+  `apps.json.corrupt.<timestamp>.bak` before falling back to the embedded catalog.
+- **Winget tab:** Scan installed packages, search the Winget repository (`--query`), run per-card
+  install/uninstall actions, upgrade all installed packages, and export/import Winget JSON manifests.
+
+### System Tweaks (Reversible)
+19 tweaks organized into *Essential Privacy* (4), *Interface Explorer* (9), and *Performance Power* (6):
+telemetry (`DiagTrack` + `AllowTelemetry`), Advertising ID, Dark Mode (system/apps), hidden files,
+file extensions, Explorer launch target, classic Win11 context menu, taskbar alignment, taskbar
+search icon, Clipboard History, Sticky Keys, Hibernate, Storage Sense, Ultimate Performance power
+plan, SysMain, Game DVR, System Restore Point, and O&O ShutUp10++.
+
+- **Exact Revert:** Before a reversible tweak runs for the first time, its original Registry value
+  and type (or absence), service start type/running state, Hibernate state, and active power plan
+  GUID are snapshotted to `HKCU\Software\VDOWNS\TweakState`. *Revert* restores that exact state
+  (updating Windows SCM via `Set-Service` before starting services) and removes the snapshot.
+- **O&O ShutUp10++:** Downloaded to an isolated temp directory and launched only if Windows reports
+  a valid Authenticode signature issued to O&O Software.
+
+### Features, Maintenance & Startup Manager
+- **Optional Windows features:** Enables Hyper-V Platform, WSL 2 (with Virtual Machine Platform),
+  Windows Sandbox, and .NET Framework 3.5 in the background with live output, `3010` restart
+  detection, and automatic disablement of Hyper-V/Sandbox on Windows Home editions.
+- **Deep System Clean:** Runs `cleanmgr.exe /sagerun:777` using dedicated slot `StateFlags0777`
+  with an explicit 20-handler allow-list (temp files, caches, logs, crash dumps, Delivery
+  Optimization, superseded updates). Never touches Downloads, Recycle Bin, previous Windows
+  installations, Windows ESD recovery files, or language packs.
+- **Startup Manager:** Scans `HKCU\...\Run`, `HKLM\...\Run`, and `HKLM\...\WOW6432Node\Run`
+  alongside `StartupApproved` state. Disabled entries are moved via Win32 Registry APIs
+  (wildcard-safe) to `HKCU\Software\VDOWNS\DisabledStartupV2` (per-user) or
+  `HKLM\Software\VDOWNS\DisabledStartupV2` (machine-wide), with strict destination allow-list
+  validation on re-enable and warnings on Windows security entries (`SecurityHealth`).
+
+### OS Debloater
+- 29 pre-installed Store/MSIX package entries matched by exact or publisher-qualified package names
+  (`MicrosoftTeams`, `Microsoft.Wallet`, `Disney.37853FC22B2CE`, `Microsoft.Todos`,
+  `Microsoft.549981C3F5F10`, etc.) so corporate `MSTeams` and unrelated third-party Store apps are
+  not matched.
+- Removes packages for the current user and optionally removes provisioned copies so they do not
+  return for new accounts. Skips `NonRemovable` and `IsFramework` packages.
+- *Select Recommended* chooses a conservative 4-item default set (`Microsoft.GetHelp` is unchecked
+  by default because Windows 11 built-in troubleshooters depend on it). Removal is not reversible
+  from within the app; reinstall from Microsoft Store if needed.
+
+### Updates, Repair & DNS
+- **Software & OS updates:** Winget bulk upgrade, Microsoft Store upgrades, and Windows /
+  driver-only updates via pinned `PSWindowsUpdate 2.2.1.5` (auto-bootstraps NuGet `>= 2.8.5.201`,
+  resolves exclusively from `Program Files`, and verifies Authenticode signatures across every
+  `.psd1`, `.psm1`, `.ps1`, `.ps1xml`, and `.dll` file before import).
+- **Update Pause:** Pauses Windows Updates for 35 days (`FlightSettingsMaxPauseDays`,
+  `PauseUpdatesStartTime`/`ExpiryTime`, `PauseFeatureUpdates*`, `PauseQualityUpdates*` using
+  `InvariantCulture` UTC timestamps) and cleanly removes all pause keys on resume.
+- **Repair tools:** Live-streamed `sfc /scannow` (UTF-16LE decoding), `dism /Online /Cleanup-Image /RestoreHealth`,
+  network stack reset (`ipconfig /flushdns`, `netsh winsock reset`, `netsh int ip reset`), and
+  emergency Windows Update reset (archives `SoftwareDistribution` and `catroot2` to timestamped
+  `.bak` directories and restarts services in `finally`).
+- **DNS Optimizer & Benchmark:** Configures Cloudflare, Google, AdGuard, or Quad9 on active
+  physical adapters (excluding VPN/Wintun/virtual interfaces), applying IPv6 only on adapters where
+  `ms_tcpip6` is enabled so IPv4-only adapters succeed cleanly. The background benchmark warms up
+  `DnsClient`, interleaves real `Resolve-DnsName` lookups, reports median latency, and ranks
+  highest-reliability resolvers first.
+
+### Health Score & Quick Boost
+- **Health Score:** 0–100 checklist across 6 baseline checks (DiagTrack service, `AllowTelemetry`
+  policy, Game DVR, SysMain, System Protection / restore point, hidden file extensions), with
+  deductions displayed in the tooltip.
+- **Quick Boost:** Creates a System Restore Point, applies snapshot-backed privacy/UI/performance
+  baselines (reversible via *System Tweaks*), and runs a symlink/reparse-point-safe `%TEMP%` clean.
+
+### Backup & Deployment
+- **Profiles (`.vdowns`):** Save and restore app, tweak, and debloat selections with schema validation.
+- **Unattended Setup Script (`.ps1`):** Exports the current selection as a standalone self-elevating
+  PowerShell script with TLS 1.2 enabled, parent registry key creation, exact tweak blocks, and
+  exact AppX package names.
+- **Developer Config Backup / Restore (`.zip`):** Archives and restores VS Code user settings and
+  extension manifest (`.vsix` paths rejected on restore), Cursor user settings, `.gitconfig`,
+  Windows PowerShell / PowerShell 7 profiles, Windows Terminal settings, Notepad++ settings, and
+  SSH `config` (private keys are never included). Backups write atomically via `.zip.tmp`; restores
+  enforce zip-slip and zip-bomb limits and copy existing files to
+  `%LOCALAPPDATA%\VDOWNS\PreRestore_<timestamp>` first.
 
 ---
 
-## Building from source
+## System State Left on Disk / Registry
+
+| Location | Purpose | Safe to Remove |
+| --- | --- | --- |
+| `HKCU\Software\VDOWNS\TweakState` | Pre-tweak snapshots for exact *Revert* | Yes (Revert then falls back to generic defaults) |
+| `HKCU\Software\VDOWNS\DisabledStartupV2` | Disabled per-user startup entries | Only after re-enabling needed items |
+| `HKLM\Software\VDOWNS\DisabledStartupV2` | Disabled machine-wide startup entries | Only after re-enabling needed items |
+| `HKCU\Software\VDOWNS\DisabledStartup` | Disabled startup entries from v3.3.x | Only after re-enabling needed items |
+| `%LOCALAPPDATA%\VDOWNS\custom-apps.json` | Custom entries added via *Add App* | Only if you no longer need custom entries |
+| `%LOCALAPPDATA%\VDOWNS\PreRestore_*` | Safety copies taken before config restore | Yes, once restore is verified |
+| `VolumeCaches\*\StateFlags0777` | Disk Cleanup allow-list slot (`777`) | Yes |
+| Power plan `c4e0702f-b217-4220-b268-5cbd645bac82` | Ultimate Performance scheme copy | Removed automatically on *Revert* |
+
+---
+
+## Building from Source
 
 ```powershell
-.\build.ps1               # checks + compile + SHA256SUMS
-.\build.ps1 -SkipCompile  # checks only
+.\build.ps1               # verify source sync, BOM, catalog, syntax; compile exe + write SHA256SUMS
+.\build.ps1 -SkipCompile  # run all checks without compiling
 ```
 
-`build.ps1` verifies that `VDOWNS_PRIME.ps1` is in sync with `src/`, reads the version from
-`$script:VdownsVersion` (set in `src/app/00-bootstrap.ps1`), verifies the UTF-8 BOM, checks `apps.json` (duplicates, ID format, embedded copy in sync), parses all scripts and compiles
-with **ps2exe 1.0.18**. Pushing a `v*` tag runs the same build in GitHub Actions (actions pinned to
-commit SHAs) and publishes `VDOWNS_PRIME.exe`, `apps.json` and `SHA256SUMS`; the tag must match the
-script version.
+`build.ps1` reads the version from `$script:VdownsVersion` in `src/app/00-bootstrap.ps1`, verifies
+that `VDOWNS_PRIME.ps1` matches `src/` with a UTF-8 BOM, validates `apps.json` and its embedded
+copy, parses every script (including `src/lib/*.ps1` and `tools/Invoke-Lint.ps1`), compiles with
+pinned **ps2exe 1.0.18**, and writes `SHA256SUMS`.
 
-## Project structure
+---
 
-```
+## Project Layout
+
+```text
 VDOWNS-PRIME/
-├── VDOWNS_PRIME.ps1        # GENERATED single-file app (do not edit by hand), UTF-8 with BOM
-├── apps.json               # App catalog (also embedded into the script as offline fallback)
+├── VDOWNS_PRIME.ps1              # Generated single-file script (UTF-8 BOM, LF)
+├── apps.json                     # Curated package catalog (also embedded as fallback)
+├── vdowns.ps1                    # Legacy entry-point forwarder to VDOWNS_PRIME.ps1
+├── build.ps1                     # Verification, pinned ps2exe build, SHA256SUMS
+├── PSScriptAnalyzerSettings.psd1 # Linter rules (incl. PSUseCompatibleSyntax 5.1/7.0)
 ├── src/
-│   ├── app/NN-*.ps1        # Fragments of the app, concatenated in file-name order
-│   ├── lib/*.ps1           # Self-contained helpers loaded into background runspaces
-│   │                       #   (VdNative, TweakState, Tasks, PSWUBootstrap, DnsBenchmark)
-│   └── ui/MainWindow.xaml  # WPF markup
-├── tools/Merge-Source.ps1  # Builds VDOWNS_PRIME.ps1 from src/ (-Check verifies it is in sync)
-├── tools/Invoke-Lint.ps1   # PSScriptAnalyzer with PSScriptAnalyzerSettings.psd1
-├── tests/*.Tests.ps1       # Pester 5 suites
-├── build.ps1               # Checks, pinned ps2exe compile, SHA256SUMS
-├── vdowns.ps1              # Legacy entry point, forwards to VDOWNS_PRIME.ps1
-├── CHANGELOG.md
-├── .github/workflows/      # ci.yml (tests + smoke), release.yml (tag -> CI -> release)
-└── legacy/                 # v2.0 WinForms script and its screenshot (reference only)
+│   ├── app/NN-*.ps1              # Ordered UI and module fragments
+│   ├── lib/*.ps1                 # ASCII-only background/helper libraries (unit-tested)
+│   └── ui/MainWindow.xaml        # WPF window markup and dark control templates
+├── tools/
+│   ├── Merge-Source.ps1          # Generates VDOWNS_PRIME.ps1 (-Check enforces sync + BOM)
+│   └── Invoke-Lint.ps1           # Runs PSScriptAnalyzer across app, libs, build, tools
+├── tests/*.Tests.ps1             # Pester 5.7.1 suites (portable + Windows integration)
+└── .github/workflows/
+    ├── ci.yml                    # Linux PS7 + Windows PS 5.1 tests, registry round-trip, smoke tests
+    └── release.yml               # Tag-triggered verified build and GitHub Release publish
 ```
 
-## Development
+---
 
-The app ships as one script because ps2exe compiles a single file and many users run the `.ps1`
-directly, but it is developed as separate files under `src/`:
+## Development & Testing
+
+Edit files under `src/` or `apps.json` (never edit `VDOWNS_PRIME.ps1` by hand), then regenerate
+and verify:
 
 ```powershell
-# 1. edit files under src/ (or apps.json)
-# 2. regenerate the single-file script
 pwsh ./tools/Merge-Source.ps1
-# 3. run the tests (Pester 5.7.1 — import explicitly on Windows PowerShell 5.1) and the linter
+./tools/Merge-Source.ps1 -Check
+./build.ps1 -SkipCompile
+./tools/Invoke-Lint.ps1
 Import-Module Pester -RequiredVersion 5.7.1
 Invoke-Pester ./tests
-./tools/Invoke-Lint.ps1
 ```
 
-- `src/app/` fragments share one script scope; `#@include <path>` lines paste `src/lib`, `src/ui`
-  or `apps.json` verbatim into here-strings.
-- Background work goes through `Start-VdTask '<function>' @{ ... } -OnComplete { ... }`: the function
-  lives in `src/lib/Tasks.ps1` (unit-testable, no WPF access) and reports through
-  `Write-VdTaskLog` / `Set-VdTaskProgress` / `Show-VdTaskMessage`; `OnComplete` runs on the UI thread.
-- Never use `GetNewClosure` (script functions disappear under `-File`); pass state through `.Tag`
-  and `$this`. Controls live in script scope only (`$btnInstall`, `Get-UIElement 'name'`).
-  Run console tools through `Invoke-VdNative` (no window flashes, no stdout/stderr deadlock).
-- `tests/TweakState.Windows.Tests.ps1` applies real tweaks to the machine and only runs when
-  `VDOWNS_ALLOW_SYSTEM_TESTS=1`. CI sets it on a throwaway runner — **do not set it on your PC**.
-- CI (`ci.yml`) runs on Linux (PowerShell 7) and Windows (Windows PowerShell 5.1): source sync,
-  build checks, Pester including a real-registry apply/revert round trip and a WPF load test, then
-  starts the full app from the `.ps1` and from the compiled exe in smoke mode
-  (`VDOWNS_SMOKE_TEST=1`: the UI loads, writes a report and closes itself). The CI exe is uploaded
-  as a build artifact. A `v*` tag runs the same CI before publishing a release.
+- All background tasks run through `Start-VdTask` (`src/app/20-core-helpers.ps1`) and pure task
+  functions in `src/lib/Tasks.ps1`; external CLI tools execute through `Invoke-VdNative` /
+  `Invoke-VdStream` (`src/lib/VdNative.ps1`).
+- `tests/TweakState.Windows.Tests.ps1` modifies real Windows registry keys and services only when
+  `VDOWNS_ALLOW_SYSTEM_TESTS=1` is set (used on throwaway CI runners; do not enable on a daily PC).
+- CI (`ci.yml`) runs on Ubuntu (PowerShell 7) and Windows (Windows PowerShell 5.1), including real
+  registry apply/revert round-trips, WPF XAML load tests, and `VDOWNS_SMOKE_TEST=1` startup checks
+  verifying `exit code 0`, `logErrors=0`, and populated UI counts for both `.ps1` and `.exe`.
+  `release.yml` re-verifies the exact release `.exe` and `SHA256SUMS` before publishing.
 
-## Versioning
+---
 
-[Semantic Versioning](https://semver.org/) and [Conventional Commits](https://www.conventionalcommits.org/).
-See [CHANGELOG.md](CHANGELOG.md).
+## License
 
-## Author & License
-
-- **Author:** [Görkem Taha Çanakcı](https://github.com/Gorkem-Taha)
-- **License:** [MIT](LICENSE)
+Released under the [MIT License](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history.

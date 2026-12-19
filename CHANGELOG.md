@@ -79,6 +79,10 @@ following a full codebase, GitHub and documentation audit.
   Windows quoting and `Invoke-VdStream` tests, zip-slip/zip-bomb/PreRestore tests, safe temp
   cleanup tests, corrupt snapshot recovery, and dated `CHANGELOG` + `src/lib` ASCII enforcement.
 
+- Removed redundant `legacy/` v2.0 archive directory (preserved in git tag `v2.0.0`) and obsolete
+  `src/app/51-tweak-state.ps1` placeholder fragment.
+- Rewrote `README.md` to match the exact `v3.5.0` behavior, counts, paths, and verification workflow.
+
 ## [3.4.0] - 2026-11-13
 
 A reliability and safety release based on a full code review. Several features advertised in 3.3.x
@@ -165,4 +169,4 @@ did not work; they are fixed here.
 - Rewrite from WinForms to WPF with background runspaces and a winget manager.
 
 ## [2.0.0] - 2025-12-23
-- WinForms release (kept in `legacy/`).
+- WinForms release (preserved in git tag `v2.0.0`).

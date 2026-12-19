@@ -11,7 +11,7 @@
 $ErrorActionPreference = "Continue"
 
 # Single source of truth for the version (build.ps1 reads this line for the exe metadata)
-$script:VdownsVersion = "3.4.0"
+$script:VdownsVersion = "3.5.0"
 
 # CI smoke test: VDOWNS_SMOKE_TEST=1 loads the whole UI, writes a report and closes itself
 # without any dialog (see .github/workflows/ci.yml). Inert in normal use.
@@ -27,19 +27,43 @@ if ([string]::IsNullOrEmpty($PSScriptRoot)) {
 } else {
     $ScriptPath = $PSScriptRoot
 }
-$ScriptPath = $ScriptPath.TrimEnd('\')
+# Preserve drive roots like C:\ so Join-Path does not produce drive-relative C:apps.json
+if ($ScriptPath -notmatch '^[A-Za-z]:\\$') {
+    $ScriptPath = $ScriptPath.TrimEnd('\')
+}
 
-if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
-    if ([string]::IsNullOrEmpty($PSCommandPath)) {
-        try {
+$isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator")
+$needsSta = ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA)
+
+if (-not $isElevated -or $needsSta) {
+    $verb = if (-not $isElevated) { 'RunAs' } else { $null }
+    try {
+        if ([string]::IsNullOrEmpty($PSCommandPath)) {
             $exePath = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-            Start-Process $exePath -Verb RunAs
-        } catch {
-            Write-Host "ERROR: Please run as Administrator." -ForegroundColor Red
-            # Read-Host removed for noConsole GUI
+            if ($exePath -match '(^|\\)(powershell|pwsh)\.exe$') {
+                throw "In-memory execution requires an elevated STA PowerShell session. Save VDOWNS_PRIME.ps1 and run it with -STA."
+            }
+            $sp = @{ FilePath = $exePath; WorkingDirectory = $ScriptPath }
+            if ($verb) { $sp.Verb = $verb }
+            Start-Process @sp
+        } else {
+            $hostExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+            $sp = @{
+                FilePath         = $hostExe
+                ArgumentList     = "-STA -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+                WorkingDirectory = $ScriptPath
+            }
+            if ($verb) { $sp.Verb = $verb }
+            Start-Process @sp
         }
-    } else {
-        Start-Process powershell.exe "-STA -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
+    } catch {
+        $msg = "Administrator privileges (STA mode) are required to run VDOWNS PRIME.`n$($_.Exception.Message)"
+        try {
+            Add-Type -AssemblyName PresentationFramework -ErrorAction SilentlyContinue
+            [System.Windows.MessageBox]::Show($msg, "VDOWNS PRIME", "OK", "Warning") | Out-Null
+        } catch {
+            Write-Host "ERROR: $msg" -ForegroundColor Red
+        }
     }
     Exit
 }
@@ -53,7 +77,10 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 
 # High-Performance Native Win32 Telemetry Subsystem (Zero-blocking, 0.05ms execution)
-Add-Type -TypeDefinition @'
+$script:NativeSysInfoError = $null
+if (-not ('NativeSysInfo' -as [type])) {
+    try {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -83,13 +110,15 @@ public static class NativeSysInfo {
     private static long _prevIdle = 0;
     private static long _prevKernel = 0;
     private static long _prevUser = 0;
+    private static bool _hasBaseline = false;
 
     public static int GetCpuLoad() {
         long idle, kernel, user;
         if (!GetSystemTimes(out idle, out kernel, out user)) return 0;
-        if (_prevIdle == 0) {
+        if (!_hasBaseline) {
             _prevIdle = idle; _prevKernel = kernel; _prevUser = user;
-            return 3;
+            _hasBaseline = true;
+            return 0;
         }
         long usr = user - _prevUser;
         long ker = kernel - _prevKernel;
@@ -103,16 +132,19 @@ public static class NativeSysInfo {
 
     public static MEMORYSTATUSEX GetMemory() {
         MEMORYSTATUSEX mem = new MEMORYSTATUSEX();
-        GlobalMemoryStatusEx(mem);
+        if (!GlobalMemoryStatusEx(mem)) return null;
         return mem;
     }
 }
-'@ -ErrorAction SilentlyContinue
+'@ -ErrorAction Stop
+    } catch {
+        $script:NativeSysInfoError = $_.Exception.Message
+    }
+}
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 try {
-
 # =============================================================================
 # 3. XAML INTERFACE DEFINITION
 # =============================================================================
@@ -932,15 +964,14 @@ function Get-VdBrush([string]$Hex) {
     }
     $script:BrushCache[$Hex]
 }
-$accentBrush  = $converter.ConvertFrom("#58A6FF")
-$successBrush = $converter.ConvertFrom("#3FB950")
-$dangerBrush  = $converter.ConvertFrom("#F85149")
-$textBrush    = $converter.ConvertFrom("#E6EDF3")
-$textDimBrush = $converter.ConvertFrom("#8B949E")
-$surfaceBrush = $converter.ConvertFrom("#161B22")
-$borderBrush  = $converter.ConvertFrom("#30363D")
-$hoverBrush   = $converter.ConvertFrom("#1F2937")
-
+$accentBrush  = Get-VdBrush "#58A6FF"
+$successBrush = Get-VdBrush "#3FB950"
+$dangerBrush  = Get-VdBrush "#F85149"
+$textBrush    = Get-VdBrush "#E6EDF3"
+$textDimBrush = Get-VdBrush "#8B949E"
+$surfaceBrush = Get-VdBrush "#161B22"
+$borderBrush  = Get-VdBrush "#30363D"
+$hoverBrush   = Get-VdBrush "#1F2937"
 # =============================================================================
 # 5. DATA STORES AND HELPER FUNCTIONS
 # =============================================================================
@@ -1064,12 +1095,46 @@ $script:TweakList    = [System.Collections.ArrayList]::new()
 $script:FeatureList  = [System.Collections.ArrayList]::new()
 $script:DebloatList  = [System.Collections.ArrayList]::new()
 $script:WingetList   = [System.Collections.ArrayList]::new()
+$script:ActiveTasks  = [System.Collections.ArrayList]::new()
+$script:LogLineCount = 0
+$script:LogErrorCount = 0
+$script:MaxLogChars  = 200000
+
+function Update-LogBadge {
+    if (-not $lblLogCount) { return }
+    if ($script:LogErrorCount -gt 0) {
+        $lblLogCount.Text = "$($script:LogLineCount) LINES | $($script:LogErrorCount) ERR"
+        $lblLogCount.Foreground = Get-VdBrush "#F85149"
+    } elseif ($script:LogLineCount -gt 0) {
+        $lblLogCount.Text = "$($script:LogLineCount) LINES"
+        $lblLogCount.Foreground = Get-VdBrush "#58A6FF"
+    } else {
+        $lblLogCount.Text = "READY"
+        $lblLogCount.Foreground = Get-VdBrush "#58A6FF"
+    }
+}
+
+function Expand-AppLogDrawer {
+    if ($logPanelGrid -and $logBox -and -not $script:logExpanded) {
+        $logPanelGrid.Height = 160
+        $logBox.Visibility = "Visible"
+        if ($btnToggleLog) { $btnToggleLog.Content = "▼ Collapse" }
+        $script:logExpanded = $true
+    }
+}
 
 function Write-AppLog {
     param([string]$Text, [string]$Type = "INFO")
+    if (-not $logBox) { return }
     $timestamp = Get-Date -Format 'HH:mm:ss'
     $logBox.AppendText("[$timestamp] [$Type] $Text`r`n")
+    if ($logBox.Text.Length -gt $script:MaxLogChars) {
+        $logBox.Text = $logBox.Text.Substring($logBox.Text.Length - [int]($script:MaxLogChars * 0.75))
+    }
     $logBox.ScrollToEnd()
+    $script:LogLineCount++
+    if ($Type -eq "ERROR") { $script:LogErrorCount++ }
+    Update-LogBadge
 }
 
 function Switch-AppTab {
@@ -1097,7 +1162,6 @@ function Show-Page {
     $pDeb  = Get-UIElement "pageDebloat"; if ($pDeb)  { $pDeb.Visibility  = "Collapsed" }
     $pUpd  = Get-UIElement "pageUpdates"; if ($pUpd)  { $pUpd.Visibility  = "Collapsed" }
     $pBak  = Get-UIElement "pageBackup";  if ($pBak)  { $pBak.Visibility  = "Collapsed" }
-    $pWin  = Get-UIElement "pageWinget";  if ($pWin)  { $pWin.Visibility  = "Collapsed" }
 
     $bInst = Get-UIElement "btnMenuInstall"; if ($bInst) { $bInst.Tag = $null }
     $bTwk  = Get-UIElement "btnMenuTweaks";  if ($bTwk)  { $bTwk.Tag  = $null }
@@ -1105,7 +1169,6 @@ function Show-Page {
     $bDeb  = Get-UIElement "btnMenuDebloat"; if ($bDeb)  { $bDeb.Tag  = $null }
     $bUpd  = Get-UIElement "btnMenuUpdates"; if ($bUpd)  { $bUpd.Tag  = $null }
     $bBak  = Get-UIElement "btnMenuBackup";  if ($bBak)  { $bBak.Tag  = $null }
-    $bWin  = Get-UIElement "btnMenuWinget";  if ($bWin)  { $bWin.Tag  = $null }
 
     switch ($PageName) {
         "install" {
@@ -1127,20 +1190,17 @@ function Show-Page {
 }
 
 function Test-WingetAvailable {
-    try {
-        $null = Get-Command winget -ErrorAction Stop
-        return $true
-    } catch {
-        [System.Windows.MessageBox]::Show(
-            "Winget (Windows Package Manager) is not installed.`nPlease install it from the Microsoft Store or GitHub.",
-            "Winget Not Found", "OK", "Warning")
-        return $false
-    }
+    $cmd = Get-Command winget -ErrorAction SilentlyContinue
+    if ($cmd) { return $true }
+    $appInst = Get-ChildItem -Path "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($appInst) { return $true }
+    [System.Windows.MessageBox]::Show(
+        "Winget (Windows Package Manager) is not installed or not accessible in this account.`nInstall 'App Installer' from the Microsoft Store or github.com/microsoft/winget-cli/releases.",
+        "Winget Not Found", "OK", "Warning")
+    return $false
 }
 
 # Hidden native-process runner shared by the UI thread and every background runspace.
-# CreateNoWindow keeps console tools (winget, powercfg, code) from flashing a window in the
-# -noConsole exe; stderr is drained asynchronously so a full stderr pipe cannot deadlock stdout.
 $script:VdNativeLib = @'
 # Register legacy OEM code pages (e.g. CP857 on Turkish Windows) on PowerShell 7 / .NET Core.
 try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { Write-Verbose "CodePagesEncodingProvider registration skipped." }
@@ -1282,29 +1342,142 @@ function ConvertFrom-VdWingetTable([string]$Text) {
 '@
 . ([scriptblock]::Create($script:VdNativeLib))
 
-# Completion watcher for background runspaces. Deliberately no closure: the tick handler and
-# OnComplete run in the script's scope, so script functions (Write-AppLog, Get-UIElement, ...)
-# resolve both in the compiled .exe and when the .ps1 is started with -File.
-function Watch-Runspace {
-    param($PS, $Handle, $Runspace, [scriptblock]$OnComplete)
-    $t = New-Object System.Windows.Threading.DispatcherTimer
-    $t.Interval = [TimeSpan]::FromMilliseconds(400)
-    $t.Tag = @{ PS = $PS; Handle = $Handle; Runspace = $Runspace; OnComplete = $OnComplete }
-    $t.Add_Tick({
-        $st = $this.Tag
-        if (-not $st.Handle.IsCompleted) { return }
-        $this.Stop()
-        $result = $null
-        try { $result = $st.PS.EndInvoke($st.Handle) } catch { Write-AppLog "Background task failed: $($_.Exception.Message)" "ERROR" }
-        foreach ($e in @($st.PS.Streams.Error)) { Write-AppLog "Background task error: $($e.Exception.Message)" "ERROR" }
-        $st.PS.Dispose()
-        $st.Runspace.Close()
-        if ($st.OnComplete) {
-            try { & $st.OnComplete $result } catch { Write-AppLog "Completion handler failed: $($_.Exception.Message)" "ERROR" }
+# Tweak state library loaded early so any background task can snapshot/restore immediately.
+$script:TweakStateLib = @'
+$VdStateRoot = 'HKCU:\Software\VDOWNS\TweakState'
+$VdUltimatePlanGuid = 'c4e0702f-b217-4220-b268-5cbd645bac82'
+
+function Get-VdRegSnapshot([string]$Path, [string]$Name) {
+    $keyExisted = [bool](Test-Path -LiteralPath $Path)
+    $snap = @{ Path = $Path; Name = $Name; Exists = $false; KeyExisted = $keyExisted }
+    if ($keyExisted) {
+        $key = Get-Item -LiteralPath $Path
+        if ($key.GetValueNames() -contains $Name) {
+            $snap.Exists = $true
+            $snap.Kind = $key.GetValueKind($Name).ToString()
+            $val = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames')
+            if ($val -is [byte[]]) { $snap.Value = [Convert]::ToBase64String($val); $snap.IsBase64 = $true } else { $snap.Value = $val }
         }
-    })
-    $t.Start()
+    }
+    $snap
 }
+
+function Restore-VdRegSnapshot($Snap) {
+    if (-not $Snap) { return }
+    if ($Snap.Exists) {
+        if (-not (Test-Path -LiteralPath $Snap.Path)) { New-Item -Path $Snap.Path -Force | Out-Null }
+        $v = $Snap.Value
+        if ($Snap.IsBase64) { $v = [Convert]::FromBase64String($v) }
+        elseif ($Snap.Kind -eq 'MultiString') { $v = [string[]]@($v) }
+        New-ItemProperty -LiteralPath $Snap.Path -Name $Snap.Name -Value $v -PropertyType $Snap.Kind -Force -ErrorAction Stop | Out-Null
+    } elseif (Test-Path -LiteralPath $Snap.Path) {
+        $key = Get-Item -LiteralPath $Snap.Path -ErrorAction SilentlyContinue
+        if ($key -and ($key.GetValueNames() -contains $Snap.Name)) {
+            Remove-ItemProperty -LiteralPath $Snap.Path -Name $Snap.Name -Force -ErrorAction Stop
+        }
+        $keyWasAbsent = ($Snap.PSObject.Properties['KeyExisted'] -and -not $Snap.KeyExisted) -or ($Snap -is [hashtable] -and $Snap.ContainsKey('KeyExisted') -and -not $Snap.KeyExisted)
+        if ($keyWasAbsent) {
+            $after = Get-Item -LiteralPath $Snap.Path -ErrorAction SilentlyContinue
+            $hasVals = $after -and ($after.GetValueNames().Count -gt 0)
+            $hasSubs = $after -and ($after.PSObject.Properties['SubKeyCount'] -and $after.SubKeyCount -gt 0)
+            if ($after -and -not $hasVals -and -not $hasSubs) {
+                Remove-Item -LiteralPath $Snap.Path -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+function Save-VdTweakState([string]$TweakName, $Spec) {
+    if (-not $Spec) { return }
+    if (-not (Test-Path $VdStateRoot)) { New-Item -Path $VdStateRoot -Force | Out-Null }
+    # Keep the very first snapshot: re-applying must not overwrite the true original
+    if ((Get-Item -Path $VdStateRoot).GetValueNames() -contains $TweakName) { return }
+    $items = foreach ($e in $Spec) {
+        if ($e.Reg) {
+            @{ Type = 'Reg'; Snap = (Get-VdRegSnapshot $e.Reg $e.Name) }
+        } elseif ($e.Svc) {
+            $svcKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$($e.Svc)"
+            $svc = Get-Service -Name $e.Svc -ErrorAction SilentlyContinue
+            @{ Type = 'Svc'; Name = $e.Svc; WasRunning = [bool]($svc -and $svc.Status -eq 'Running')
+               Start = (Get-VdRegSnapshot $svcKey 'Start'); Delayed = (Get-VdRegSnapshot $svcKey 'DelayedAutostart') }
+        } elseif ($e.Key) {
+            $subPath = Join-Path $e.Key 'InprocServer32'
+            @{ Type = 'Key'; Path = $e.Key; Existed = [bool](Test-Path -LiteralPath $e.Key); SubExisted = [bool](Test-Path -LiteralPath $subPath) }
+        } elseif ($e.Hibernate) {
+            $pKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power'
+            $h = (Get-ItemProperty -Path $pKey -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled
+            if ($null -eq $h) {
+                $h = (Get-ItemProperty -Path $pKey -Name HibernateEnabledDefault -ErrorAction SilentlyContinue).HibernateEnabledDefault
+            }
+            $hType = (Get-ItemProperty -Path $pKey -Name HiberFileType -ErrorAction SilentlyContinue).HiberFileType
+            @{ Type = 'Hibernate'; Enabled = ($h -eq 1); HiberFileType = $hType }
+        } elseif ($e.PowerPlan) {
+            $m = [regex]::Match((powercfg /getactivescheme | Out-String), '[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}')
+            if (-not $m.Success) { throw "Could not determine the active power plan GUID." }
+            @{ Type = 'PowerPlan'; ActiveGuid = $m.Value }
+        }
+    }
+    $json = ConvertTo-Json -InputObject @($items) -Depth 6 -Compress
+    New-ItemProperty -Path $VdStateRoot -Name $TweakName -Value $json -PropertyType String -Force -ErrorAction Stop | Out-Null
+}
+
+function Restore-VdTweakState([string]$TweakName) {
+    if (-not (Test-Path $VdStateRoot)) { return $false }
+    $json = (Get-Item -Path $VdStateRoot).GetValue($TweakName)
+    if (-not $json) { return $false }
+    try {
+        $parsed = @($json | ConvertFrom-Json)
+    } catch {
+        # Corrupted snapshot would otherwise lock Revert permanently; clear it and allow fallback Undo
+        Remove-ItemProperty -Path $VdStateRoot -Name $TweakName -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    foreach ($it in $parsed) {
+        switch ($it.Type) {
+            'Reg' { Restore-VdRegSnapshot $it.Snap }
+            'Svc' {
+                # Update Windows SCM directly via Set-Service so Start-Service does not fail with Error 1058
+                $startVal = if ($it.Start -and $it.Start.Exists) { [int]$it.Start.Value } else { $null }
+                $startupMap = @{ 2 = 'Automatic'; 3 = 'Manual'; 4 = 'Disabled' }
+                if ($null -ne $startVal -and $startupMap.ContainsKey($startVal)) {
+                    Set-Service -Name $it.Name -StartupType $startupMap[$startVal] -ErrorAction Stop
+                } else {
+                    Restore-VdRegSnapshot $it.Start
+                }
+                Restore-VdRegSnapshot $it.Delayed
+                if ($it.WasRunning) { Start-Service -Name $it.Name -ErrorAction Stop }
+            }
+            'Key' {
+                if (-not $it.Existed -and (Test-Path -LiteralPath $it.Path)) {
+                    Remove-Item -LiteralPath $it.Path -Recurse -Force -ErrorAction Stop
+                } elseif ($it.Existed -and $it.PSObject.Properties['SubExisted'] -and -not $it.SubExisted) {
+                    $subPath = Join-Path $it.Path 'InprocServer32'
+                    if (Test-Path -LiteralPath $subPath) { Remove-Item -LiteralPath $subPath -Recurse -Force -ErrorAction Stop }
+                }
+            }
+            'Hibernate' {
+                if ($it.Enabled) {
+                    powercfg /hibernate on | Out-Null
+                    if ($it.PSObject.Properties['HiberFileType'] -and $it.HiberFileType -eq 0) {
+                        powercfg /h /type reduced | Out-Null
+                    }
+                } else {
+                    powercfg /hibernate off | Out-Null
+                }
+            }
+            'PowerPlan' {
+                if ($it.ActiveGuid) { powercfg /setactive $it.ActiveGuid | Out-Null }
+                if ($it.ActiveGuid -ne $VdUltimatePlanGuid -and ((powercfg /list | Out-String) -match $VdUltimatePlanGuid)) {
+                    powercfg /delete $VdUltimatePlanGuid 2>$null | Out-Null
+                    $global:LASTEXITCODE = 0
+                }
+            }
+        }
+    }
+    Remove-ItemProperty -Path $VdStateRoot -Name $TweakName -Force -ErrorAction SilentlyContinue
+    return $true
+}
+'@
 
 # Background task library (src/lib/Tasks.ps1), loaded into every task runspace.
 $script:VdTasksLib = @'
@@ -2064,6 +2237,37 @@ function Invoke-VdPrimeBoost {
 }
 '@
 
+# Completion watcher for background runspaces. Deliberately no closure: the tick handler and
+# OnComplete run in the script's scope, so script functions (Write-AppLog, Get-UIElement, ...)
+# resolve both in the compiled .exe and when the .ps1 is started with -File.
+function Watch-Runspace {
+    param($PS, $Handle, $Runspace, [scriptblock]$OnComplete, [string]$Label = 'Task')
+    $t = New-Object System.Windows.Threading.DispatcherTimer
+    $t.Interval = [TimeSpan]::FromMilliseconds(400)
+    $entry = @{ Timer = $t; PS = $PS; Handle = $Handle; Runspace = $Runspace; OnComplete = $OnComplete; Label = $Label }
+    $t.Tag = $entry
+    [void]$script:ActiveTasks.Add($entry)
+    $t.Add_Tick({
+        $st = $this.Tag
+        if (-not $st.Handle.IsCompleted) { return }
+        $this.Stop()
+        [void]$script:ActiveTasks.Remove($st)
+        $result = $null
+        try {
+            try { $result = $st.PS.EndInvoke($st.Handle) } catch { Write-AppLog "Background task failed: $($_.Exception.Message)" "ERROR" }
+            foreach ($e in @($st.PS.Streams.Error)) { Write-AppLog "Background task error: $($e.Exception.Message)" "ERROR" }
+        } finally {
+            try { $st.PS.Dispose() } catch { Write-Verbose "PS dispose skipped." }
+            try { $st.Runspace.Close() } catch { Write-Verbose "Runspace close skipped." }
+            try { $st.Runspace.Dispose() } catch { Write-Verbose "Runspace dispose skipped." }
+        }
+        if ($st.OnComplete) {
+            try { & $st.OnComplete $result } catch { Write-AppLog "Completion handler failed: $($_.Exception.Message)" "ERROR" }
+        }
+    })
+    $t.Start()
+}
+
 # Context handed to a task: the window (for its Dispatcher) and the controls it may update.
 function New-VdTaskContext {
     param($ProgressBar, $ProgressText)
@@ -2082,41 +2286,43 @@ function Start-VdTask {
     [void]$ps.AddStatement().AddCommand($Command)
     foreach ($k in $Parameters.Keys) { [void]$ps.AddParameter($k, $Parameters[$k]) }
     $handle = $ps.BeginInvoke()
-    Watch-Runspace -PS $ps -Handle $handle -Runspace $runspace -OnComplete $OnComplete
+    Watch-Runspace -PS $ps -Handle $handle -Runspace $runspace -OnComplete $OnComplete -Label $Command
 }
 
 function Start-StreamingCommand {
-    param([string]$FileName, [string]$Arguments)
-    $shown = if ($FileName -eq "powershell.exe" -and $Arguments -match '-EncodedCommand') { "powershell.exe (script)" } else { "$FileName $Arguments" }
+    param(
+        [string]$FileName,
+        [string]$Arguments = '',
+        [string[]]$ArgList = @(),
+        [scriptblock]$OnComplete
+    )
+    Expand-AppLogDrawer
+    $displayArgs = if ($ArgList -and $ArgList.Count -gt 0) { Format-VdNativeArgList $ArgList } else { $Arguments }
+    $shown = if ($FileName -eq "powershell.exe" -and $displayArgs -match '-EncodedCommand') { "powershell.exe (script)" } else { "$FileName $displayArgs" }
     Write-AppLog $shown "CMD"
-    Start-VdTask 'Invoke-VdStream' @{ FileName = $FileName; Arguments = $Arguments; SH = (New-VdTaskContext) }
+    $taskParams = @{ FileName = $FileName; Arguments = $Arguments; ArgList = $ArgList; SH = (New-VdTaskContext) }
+    Start-VdTask 'Invoke-VdStream' $taskParams -OnComplete $OnComplete
 }
 
 function Start-PSStreamingCommand {
-    param([string]$PSScript)
+    param([string]$PSScript, [scriptblock]$OnComplete)
     $bytes = [System.Text.Encoding]::Unicode.GetBytes($PSScript)
     $encoded = [Convert]::ToBase64String($bytes)
-    Start-StreamingCommand "powershell.exe" "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    Start-StreamingCommand -FileName "powershell.exe" -ArgList @('-NonInteractive', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) -OnComplete $OnComplete
 }
-
 # =============================================================================
 # 6. NAVIGATION
 # =============================================================================
 if ($btnMenuInstall) { $btnMenuInstall.Add_Click({ Show-Page "install" }) }
-if ($btnMenuWinget) { $btnMenuWinget.Add_Click({ Show-Page "winget" }) }
-if ($btnMenuTweaks) { $btnMenuTweaks.Add_Click({ Show-Page "tweaks" }) }
-if ($btnMenuConfig) { $btnMenuConfig.Add_Click({ Show-Page "config" }) }
+if ($btnMenuTweaks)  { $btnMenuTweaks.Add_Click({ Show-Page "tweaks" }) }
+if ($btnMenuConfig)  { $btnMenuConfig.Add_Click({ Show-Page "config" }) }
 if ($btnMenuDebloat) { $btnMenuDebloat.Add_Click({ Show-Page "debloat" }) }
 if ($btnMenuUpdates) { $btnMenuUpdates.Add_Click({ Show-Page "updates" }) }
-if ($btnMenuBackup) { $btnMenuBackup.Add_Click({ Show-Page "backup" }) }
-if ($btnExit) { $btnExit.Add_Click({ if ($window) { $window.Close() } }) }
-if ($btnClearLog -and $logBox) { $btnClearLog.Add_Click({ $logBox.Clear() }) }
+if ($btnMenuBackup)  { $btnMenuBackup.Add_Click({ Show-Page "backup" }) }
+if ($btnExit)        { $btnExit.Add_Click({ if ($window) { $window.Close() } }) }
 
-$btnTabCurated = Get-UIElement "btnTabCurated"
-$btnTabWinget  = Get-UIElement "btnTabWinget"
 if ($btnTabCurated) { $btnTabCurated.Add_Click({ Switch-AppTab "curated" }) }
 if ($btnTabWinget)  { $btnTabWinget.Add_Click({ Switch-AppTab "winget" }) }
-
 # =============================================================================
 # 7. APP CENTER
 # =============================================================================
@@ -2396,6 +2602,8 @@ if ($btnUninstall) { $btnUninstall.Add_Click({ Start-AppBatch 'uninstall' }) }
 # =============================================================================
 # 8. WINGET MANAGER MODULE
 # =============================================================================
+$script:WingetQuerySeq = 0
+
 function Set-WingetBusy([string]$Message) {
     $panel = Get-UIElement "wingetProgressPanel"
     $txt = Get-UIElement "wingetProgressText"
@@ -2406,14 +2614,18 @@ function Set-WingetBusy([string]$Message) {
 }
 
 function Show-WingetPackageList {
-    param([array]$Items)
+    param([array]$Items, [ValidateSet('list', 'search')][string]$Kind = 'list')
     if (-not $wingetResultsContainer) { return }
     $wingetResultsContainer.Children.Clear()
     [void]$script:WingetList.Clear()
 
     $wrapPanel = New-Object System.Windows.Controls.WrapPanel
 
-    foreach ($item in $Items) {
+    foreach ($item in @($Items | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace($_.Id) })) {
+        $pkgId = "$($item.Id)".Trim()
+        $isTruncated = $pkgId.EndsWith([string][char]0x2026)
+        $isLocalOnly = ($Kind -eq 'list') -and ([string]::IsNullOrWhiteSpace($item.Source) -or $pkgId -match '^(ARP|MSIX)\\')
+
         $card = New-Object System.Windows.Controls.Border
         $card.CornerRadius = [System.Windows.CornerRadius]::new(8)
         $card.Background = $surfaceBrush
@@ -2433,7 +2645,8 @@ function Show-WingetPackageList {
         $nameText.TextTrimming = "CharacterEllipsis"
 
         $idText = New-Object System.Windows.Controls.TextBlock
-        $idText.Text = "ID: $($item.Id)"
+        $idText.Text = "ID: $pkgId"
+        $idText.ToolTip = $pkgId
         $idText.Foreground = $accentBrush
         $idText.FontSize = 11
         $idText.Margin = [System.Windows.Thickness]::new(0, 2, 0, 0)
@@ -2472,6 +2685,10 @@ function Show-WingetPackageList {
         $instCardBtn.Padding = [System.Windows.Thickness]::new(0, 5, 0, 5)
         $instCardBtn.Cursor = [System.Windows.Input.Cursors]::Hand
         if ($roundedStyle) { $instCardBtn.Style = $roundedStyle }
+        if ($isLocalOnly -or $isTruncated) {
+            $instCardBtn.IsEnabled = $false
+            $instCardBtn.ToolTip = if ($isTruncated) { "Package ID was truncated by winget output; search by name for the full ID." } else { "Local (non-winget) package cannot be installed via winget." }
+        }
         [System.Windows.Controls.Grid]::SetColumn($instCardBtn, 0)
 
         $uninstCardBtn = New-Object System.Windows.Controls.Button
@@ -2482,31 +2699,37 @@ function Show-WingetPackageList {
         $uninstCardBtn.Padding = [System.Windows.Thickness]::new(0, 5, 0, 5)
         $uninstCardBtn.Cursor = [System.Windows.Input.Cursors]::Hand
         if ($roundedStyle) { $uninstCardBtn.Style = $roundedStyle }
+        if ($Kind -eq 'search' -or $isTruncated) {
+            $uninstCardBtn.IsEnabled = $false
+            $uninstCardBtn.ToolTip = if ($isTruncated) { "Package ID was truncated by winget output." } else { "Scan Installed packages to uninstall." }
+        }
         [System.Windows.Controls.Grid]::SetColumn($uninstCardBtn, 2)
 
         [void]$btnGrid.Children.Add($instCardBtn)
         [void]$btnGrid.Children.Add($uninstCardBtn)
         [void]$cbContent.Children.Add($btnGrid)
 
-        $instCardBtn.Tag = @{ Id = "$($item.Id)"; Name = "$($item.Name)" }
+        $instCardBtn.Tag = @{ Id = $pkgId; Name = "$($item.Name)" }
         $uninstCardBtn.Tag = $instCardBtn.Tag
 
         $instCardBtn.Add_Click({
             $pkg = $this.Tag
             if (-not (Test-WingetAvailable)) { return }
-            if ($pkg.Id -match '"' -or [string]::IsNullOrWhiteSpace($pkg.Id)) { Write-AppLog "Refusing unexpected package id: $($pkg.Id)" "ERROR"; return }
+            if (-not (Test-VdWingetPackageId $pkg.Id)) { Write-AppLog "Refusing unexpected package id: $($pkg.Id)" "ERROR"; return }
             Write-AppLog "Installing package: $($pkg.Name) ($($pkg.Id))..." "ACTION"
-            Start-StreamingCommand "winget" "install --id `"$($pkg.Id)`" -e --silent --accept-package-agreements --accept-source-agreements"
+            Start-StreamingCommand -FileName "winget" -ArgList @('install', '--id', $pkg.Id, '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
         })
 
         $uninstCardBtn.Add_Click({
             $pkg = $this.Tag
             if (-not (Test-WingetAvailable)) { return }
-            if ($pkg.Id -match '"' -or [string]::IsNullOrWhiteSpace($pkg.Id)) { Write-AppLog "Refusing unexpected package id: $($pkg.Id)" "ERROR"; return }
+            if ([string]::IsNullOrWhiteSpace($pkg.Id) -or $pkg.Id -match '[\x00-\x1F\x7F"]' -or $pkg.Id.StartsWith('-') -or $pkg.Id.EndsWith('\')) {
+                Write-AppLog "Refusing unexpected package id: $($pkg.Id)" "ERROR"; return
+            }
             $res = [System.Windows.MessageBox]::Show("Uninstall $($pkg.Name)?`n($($pkg.Id))", "Confirm Uninstall", "YesNo", "Warning")
             if ($res -ne [System.Windows.MessageBoxResult]::Yes) { return }
             Write-AppLog "Uninstalling package: $($pkg.Name) ($($pkg.Id))..." "WARN"
-            Start-StreamingCommand "winget" "uninstall --id `"$($pkg.Id)`" -e --silent --accept-source-agreements --force"
+            Start-StreamingCommand -FileName "winget" -ArgList @('uninstall', '--id', $pkg.Id, '-e', '--silent', '--accept-source-agreements', '--disable-interactivity', '--force')
         })
 
         $card.Child = $cbContent
@@ -2514,29 +2737,41 @@ function Show-WingetPackageList {
         $card.Add_MouseLeave({ $this.Background = $surfaceBrush; $this.BorderBrush = $borderBrush })
 
         [void]$wrapPanel.Children.Add($card)
-        [void]$script:WingetList.Add(@{Id=$item.Id; Name=$item.Name; Card=$card})
+        [void]$script:WingetList.Add(@{ Id = $pkgId; Name = "$($item.Name)"; Card = $card })
     }
     [void]$wingetResultsContainer.Children.Add($wrapPanel)
 }
 
-# Search Installed Filter
+# Search Installed Filter (culture-invariant so Turkish Windows I/i matches properly) + Enter for online search
 if ($wingetSearchBox) {
     $wingetSearchBox.Add_TextChanged({
-        $query = $wingetSearchBox.Text.ToLower()
+        $query = $wingetSearchBox.Text.ToLowerInvariant()
         if ($wingetSearchPlaceholder) {
             $wingetSearchPlaceholder.Visibility = if ($query.Length -gt 0) { "Collapsed" } else { "Visible" }
         }
         foreach ($item in $script:WingetList) {
-            $visible = ($query.Length -eq 0) -or ($item.Name.ToLower().Contains($query)) -or ($item.Id.ToLower().Contains($query))
+            $visible = ($query.Length -eq 0) -or ($item.Name.ToLowerInvariant().Contains($query)) -or ($item.Id.ToLowerInvariant().Contains($query))
             $item.Card.Visibility = if ($visible) { "Visible" } else { "Collapsed" }
+        }
+    })
+    $wingetSearchBox.Add_KeyDown({
+        param($s, $e)
+        $null = $s
+        if ($e.Key -eq [System.Windows.Input.Key]::Return -and $btnWingetSearch -and $btnWingetSearch.IsEnabled) {
+            $q = $wingetSearchBox.Text.Trim()
+            if ($q.Length -gt 0) { Start-WingetQuery 'search' $q }
         }
     })
 }
 
-# Scan installed packages / search the repository (background task, results rendered as cards)
+# Scan installed packages / search the repository (background task, guarded against concurrent clicks)
 function Start-WingetQuery {
     param([ValidateSet('list', 'search')][string]$Kind, [string]$Query)
     if (-not (Test-WingetAvailable)) { return }
+    $script:WingetQuerySeq++
+    $script:LastWingetQueryKind = $Kind
+    if ($btnScanWingetInstalled) { $btnScanWingetInstalled.IsEnabled = $false }
+    if ($btnWingetSearch) { $btnWingetSearch.IsEnabled = $false }
     $window.Cursor = [System.Windows.Input.Cursors]::Wait
     if ($Kind -eq 'list') {
         Write-AppLog "Scanning installed packages via Winget..." "ACTION"
@@ -2545,12 +2780,20 @@ function Start-WingetQuery {
         Write-AppLog "Searching online Winget repository for: $Query..." "ACTION"
         Set-WingetBusy "Searching the Winget repository for '$Query'..."
     }
-    $onDone = if ($Kind -eq 'list') {
-        { param($result) $results = @($result); $window.Cursor = [System.Windows.Input.Cursors]::Arrow; Set-WingetBusy $null; Show-WingetPackageList $results; Write-AppLog "Winget Scan complete: $($results.Count) packages found." "SUCCESS" }
-    } else {
-        { param($result) $results = @($result); $window.Cursor = [System.Windows.Input.Cursors]::Arrow; Set-WingetBusy $null; Show-WingetPackageList $results; Write-AppLog "Winget Online Search complete: $($results.Count) matching packages found." "SUCCESS" }
+    Start-VdTask 'Invoke-VdWingetQuery' @{ Kind = $Kind; Query = $Query; SH = (New-VdTaskContext) } -OnComplete {
+        param($result)
+        $results = @($result | Where-Object { $_ })
+        $window.Cursor = [System.Windows.Input.Cursors]::Arrow
+        if ($btnScanWingetInstalled) { $btnScanWingetInstalled.IsEnabled = $true }
+        if ($btnWingetSearch) { $btnWingetSearch.IsEnabled = $true }
+        Set-WingetBusy $null
+        Show-WingetPackageList -Items $results -Kind $script:LastWingetQueryKind
+        if ($script:LastWingetQueryKind -eq 'list') {
+            Write-AppLog "Winget Scan complete: $($results.Count) packages found." "SUCCESS"
+        } else {
+            Write-AppLog "Winget Online Search complete: $($results.Count) matching packages found." "SUCCESS"
+        }
     }
-    Start-VdTask 'Invoke-VdWingetQuery' @{ Kind = $Kind; Query = $Query } -OnComplete $onDone
 }
 
 if ($btnScanWingetInstalled) { $btnScanWingetInstalled.Add_Click({ Start-WingetQuery 'list' }) }
@@ -2572,11 +2815,13 @@ if ($btnWingetUpgradeAll) {
         if (-not (Test-WingetAvailable)) { return }
         $res = [System.Windows.MessageBox]::Show("Upgrade all installed Winget applications to their latest available versions?", "Upgrade All Apps", "YesNo", "Question")
         if ($res -ne "Yes") { return }
+        $btnWingetUpgradeAll.IsEnabled = $false
         Write-AppLog "Starting bulk upgrade of all installed packages via Winget..." "ACTION"
-        Start-StreamingCommand "winget" "upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements"
+        Start-StreamingCommand -FileName "winget" -ArgList @('upgrade', '--all', '--silent', '--include-unknown', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') -OnComplete {
+            if ($btnWingetUpgradeAll) { $btnWingetUpgradeAll.IsEnabled = $true }
+        }
     })
 }
-
 # =============================================================================
 # 9. SYSTEM TWEAKS
 # =============================================================================
@@ -2599,7 +2844,7 @@ function Add-TweakGroup {
     $headerText.Text = $Title
     $headerText.FontSize = 16
     $headerText.FontWeight = "Bold"
-    $headerText.Foreground = $converter.ConvertFrom($Color)
+    $headerText.Foreground = Get-VdBrush $Color
     $headerText.Margin = [System.Windows.Thickness]::new(0, 0, 0, 12)
     [void]$innerStack.Children.Add($headerText)
 
@@ -2609,177 +2854,164 @@ function Add-TweakGroup {
     $sep.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
     [void]$innerStack.Children.Add($sep)
 
+    $snapNames = @()
+    if (Test-Path -LiteralPath "HKCU:\Software\VDOWNS\TweakState") {
+        try { $snapNames = @((Get-Item -LiteralPath "HKCU:\Software\VDOWNS\TweakState").GetValueNames()) } catch { $snapNames = @() }
+    }
+
     foreach ($t in $Tweaks) {
+        $hasSnap = ($snapNames -contains $t.Name)
         $cb = New-Object System.Windows.Controls.CheckBox
-        $cb.Content = $t.Name
+        $cb.Content = if ($hasSnap) { "$($t.Name)  [Snapshot saved]" } else { $t.Name }
+        if ($t.Desc) { $cb.ToolTip = $t.Desc }
         $cb.Foreground = $textBrush
         $cb.FontSize = 13
         $cb.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
         $cb.Cursor = [System.Windows.Input.Cursors]::Hand
         [void]$innerStack.Children.Add($cb)
-        [void]$script:TweakList.Add(@{Check=$cb; Do=$t.Do; Undo=$t.Undo; Name=$t.Name; Tag=$t.Tag; State=$t.State})
+        $needsExp = if ($t.ContainsKey('NeedsExplorerRestart')) { [bool]$t.NeedsExplorerRestart } else { $false }
+        [void]$script:TweakList.Add(@{
+            Check = $cb; Do = $t.Do; Undo = $t.Undo; Name = $t.Name; Tag = $t.Tag
+            State = $t.State; NeedsExplorerRestart = $needsExp; Desc = $t.Desc
+        })
     }
 
     $group.Child = $innerStack
     if ($tweakContainer) { [void]$tweakContainer.Children.Add($group) }
 }
-
-# Tweak state library: loaded into the apply/revert runspaces. Before a tweak runs for the
-# first time, every value it touches is snapshotted to HKCU:\Software\VDOWNS\TweakState so
-# "Revert" can put back exactly what was there (including "value did not exist").
-$script:TweakStateLib = @'
-$VdStateRoot = 'HKCU:\Software\VDOWNS\TweakState'
-$VdUltimatePlanGuid = 'c4e0702f-b217-4220-b268-5cbd645bac82'
-
-function Get-VdRegSnapshot([string]$Path, [string]$Name) {
-    $snap = @{ Path = $Path; Name = $Name; Exists = $false }
-    if (Test-Path -LiteralPath $Path) {
-        $key = Get-Item -LiteralPath $Path
-        if ($key.GetValueNames() -contains $Name) {
-            $snap.Exists = $true
-            $snap.Kind = $key.GetValueKind($Name).ToString()
-            $val = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames')
-            if ($val -is [byte[]]) { $snap.Value = [Convert]::ToBase64String($val); $snap.IsBase64 = $true } else { $snap.Value = $val }
-        }
-    }
-    $snap
-}
-
-function Restore-VdRegSnapshot($Snap) {
-    if (-not $Snap) { return }
-    if ($Snap.Exists) {
-        if (-not (Test-Path -LiteralPath $Snap.Path)) { New-Item -Path $Snap.Path -Force | Out-Null }
-        $v = $Snap.Value
-        if ($Snap.IsBase64) { $v = [Convert]::FromBase64String($v) }
-        elseif ($Snap.Kind -eq 'MultiString') { $v = [string[]]@($v) }
-        New-ItemProperty -LiteralPath $Snap.Path -Name $Snap.Name -Value $v -PropertyType $Snap.Kind -Force -ErrorAction Stop | Out-Null
-    } elseif (Test-Path -LiteralPath $Snap.Path) {
-        Remove-ItemProperty -LiteralPath $Snap.Path -Name $Snap.Name -Force -ErrorAction SilentlyContinue
-    }
-}
-
-function Save-VdTweakState([string]$TweakName, $Spec) {
-    if (-not $Spec) { return }
-    if (-not (Test-Path $VdStateRoot)) { New-Item -Path $VdStateRoot -Force | Out-Null }
-    # Keep the very first snapshot: re-applying must not overwrite the true original
-    if ((Get-Item -Path $VdStateRoot).GetValueNames() -contains $TweakName) { return }
-    $items = foreach ($e in $Spec) {
-        if ($e.Reg) {
-            @{ Type = 'Reg'; Snap = (Get-VdRegSnapshot $e.Reg $e.Name) }
-        } elseif ($e.Svc) {
-            $svcKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$($e.Svc)"
-            $svc = Get-Service -Name $e.Svc -ErrorAction SilentlyContinue
-            @{ Type = 'Svc'; Name = $e.Svc; WasRunning = [bool]($svc -and $svc.Status -eq 'Running')
-               Start = (Get-VdRegSnapshot $svcKey 'Start'); Delayed = (Get-VdRegSnapshot $svcKey 'DelayedAutostart') }
-        } elseif ($e.Key) {
-            @{ Type = 'Key'; Path = $e.Key; Existed = [bool](Test-Path -LiteralPath $e.Key) }
-        } elseif ($e.Hibernate) {
-            $h = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled
-            @{ Type = 'Hibernate'; Enabled = ($h -eq 1) }
-        } elseif ($e.PowerPlan) {
-            $m = [regex]::Match((powercfg /getactivescheme | Out-String), '[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}')
-            @{ Type = 'PowerPlan'; ActiveGuid = $m.Value }
-        }
-    }
-    $json = ConvertTo-Json -InputObject @($items) -Depth 6 -Compress
-    New-ItemProperty -Path $VdStateRoot -Name $TweakName -Value $json -PropertyType String -Force -ErrorAction Stop | Out-Null
-}
-
-function Restore-VdTweakState([string]$TweakName) {
-    if (-not (Test-Path $VdStateRoot)) { return $false }
-    $json = (Get-Item -Path $VdStateRoot).GetValue($TweakName)
-    if (-not $json) { return $false }
-    foreach ($it in ($json | ConvertFrom-Json)) {
-        switch ($it.Type) {
-            'Reg' { Restore-VdRegSnapshot $it.Snap }
-            'Svc' {
-                Restore-VdRegSnapshot $it.Start
-                Restore-VdRegSnapshot $it.Delayed
-                if ($it.WasRunning) { Start-Service -Name $it.Name -ErrorAction SilentlyContinue }
-            }
-            'Key' { if (-not $it.Existed -and (Test-Path -LiteralPath $it.Path)) { Remove-Item -LiteralPath $it.Path -Recurse -Force -ErrorAction Stop } }
-            'Hibernate' { if ($it.Enabled) { powercfg /hibernate on | Out-Null } else { powercfg /hibernate off | Out-Null } }
-            'PowerPlan' {
-                if ($it.ActiveGuid) { powercfg /setactive $it.ActiveGuid | Out-Null }
-                if ($it.ActiveGuid -ne $VdUltimatePlanGuid) { powercfg /delete $VdUltimatePlanGuid 2>$null | Out-Null }
-            }
-        }
-    }
-    Remove-ItemProperty -Path $VdStateRoot -Name $TweakName -Force -ErrorAction SilentlyContinue
-    return $true
-}
-'@
-
+# Tweak state library ($script:TweakStateLib) is loaded early in 20-core-helpers.ps1 so
+# every Start-VdTask runspace (including Quick Boost and Tweaks) shares the same snapshot engine.
 # The OO ShutUp10 binary only runs if Windows reports a valid Authenticode signature from O&O Software.
 $essentialTweaks = @(
-    @{Name="Create Restore Point"; Tag="Essential";
-      Do={ Checkpoint-Computer -Description "VDOWNSPrimeRestore" -RestorePointType "MODIFY_SETTINGS" };
+    @{Name="Create Restore Point"; Tag="Essential"; NeedsExplorerRestart=$false;
+      Desc="Enables System Protection on the OS drive and creates a restore point (Windows limits to 1 per 24h).";
+      Do={ $drv = if ($env:SystemDrive) { "$($env:SystemDrive)\" } else { "C:\" }; Enable-ComputerRestore -Drive $drv -ErrorAction Stop; Checkpoint-Computer -Description "VDOWNSPrimeRestore" -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop };
       Undo={ throw "Restore points are not removed automatically; use System Protection to manage them." } },
-    @{Name="Run OO ShutUp10"; Tag="Essential";
-      Do={ $url = "https://dl5.oo-software.com/files/ooshutup10/OOSU10.exe"; $dir = Join-Path $env:TEMP ("VDOWNS_OOSU_" + [guid]::NewGuid().ToString("N")); New-Item -ItemType Directory -Path $dir -Force | Out-Null; $exe = Join-Path $dir "OOSU10.exe"; Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing -ErrorAction Stop; $sig = Get-AuthenticodeSignature -FilePath $exe; if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "O&O Software") { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue; throw "OOSU10.exe signature check failed ($($sig.Status)); file deleted, not executed." }; Start-Process -FilePath $exe };
+    @{Name="Run OO ShutUp10"; Tag="Essential"; NeedsExplorerRestart=$false;
+      Desc="Downloads O&O ShutUp10++, verifies its O&O Software Authenticode signature, and launches it.";
+      Do={ [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $url = "https://dl5.oo-software.com/files/ooshutup10/OOSU10.exe"; $dir = Join-Path $env:TEMP ("VDOWNS_OOSU_" + [guid]::NewGuid().ToString("N")); New-Item -ItemType Directory -Path $dir -Force | Out-Null; $exe = Join-Path $dir "OOSU10.exe"; Invoke-WebRequest -Uri $url -OutFile $exe -UseBasicParsing -ErrorAction Stop; $sig = Get-AuthenticodeSignature -FilePath $exe; if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "O&O Software") { Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue; throw "OOSU10.exe signature check failed ($($sig.Status)); file deleted, not executed." }; Start-Process -FilePath $exe };
       Undo={ throw "Open O&O ShutUp10 and use its own undo to revert its settings." } },
-    @{Name="Disable Telemetry"; Tag="Essential"; State=@(@{Svc="DiagTrack"});
-      Do={ Set-Service DiagTrack -StartupType Disabled -EA SilentlyContinue; Stop-Service DiagTrack -EA SilentlyContinue };
-      Undo={ Set-Service DiagTrack -StartupType Automatic; Start-Service DiagTrack } },
-    @{Name="Disable Ad ID"; Tag="Essential"; State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"; Name="Enabled"});
-      Do={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" -Name "Enabled" -Value 0 };
-      Undo={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" -Name "Enabled" -Value 1 } }
+    @{Name="Disable Telemetry"; Tag="Essential"; NeedsExplorerRestart=$false;
+      Desc="Stops/disables DiagTrack telemetry service and sets AllowTelemetry policy to 0.";
+      State=@(@{Svc="DiagTrack"}, @{Reg="HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection"; Name="AllowTelemetry"});
+      Do={ $p = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "AllowTelemetry" -Value 0; if (Get-Service DiagTrack -ErrorAction SilentlyContinue) { Stop-Service DiagTrack -Force -ErrorAction Stop; Set-Service DiagTrack -StartupType Disabled -ErrorAction Stop } };
+      Undo={ $p = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection"; if (Test-Path -LiteralPath $p) { Remove-ItemProperty -Path $p -Name "AllowTelemetry" -Force -ErrorAction SilentlyContinue }; if (Get-Service DiagTrack -ErrorAction SilentlyContinue) { Set-Service DiagTrack -StartupType Automatic -ErrorAction Stop; Start-Service DiagTrack -ErrorAction Stop } } },
+    @{Name="Disable Ad ID"; Tag="Essential"; NeedsExplorerRestart=$false;
+      Desc="Turns off Windows Advertising ID for the current user.";
+      State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"; Name="Enabled"});
+      Do={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "Enabled" -Value 0 };
+      Undo={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "Enabled" -Value 1 } }
 )
 
 $uiTweaks = @(
-    @{Name="Dark Mode (System)"; Tag="UI"; State=@(@{Reg="HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; Name="SystemUsesLightTheme"});
-      Do={ Set-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "SystemUsesLightTheme" -Value 0 };
-      Undo={ Set-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "SystemUsesLightTheme" -Value 1 } },
-    @{Name="Dark Mode (Apps)"; Tag="UI"; State=@(@{Reg="HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; Name="AppsUseLightTheme"});
-      Do={ Set-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -Value 0 };
-      Undo={ Set-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -Value 1 } },
-    @{Name="Show Hidden Files"; Tag="UI"; State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name="Hidden"});
-      Do={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Hidden" -Value 1 };
-      Undo={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "Hidden" -Value 2 } },
-    @{Name="Show File Extensions"; Tag="UI"; State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name="HideFileExt"});
-      Do={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "HideFileExt" -Value 0 };
-      Undo={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "HideFileExt" -Value 1 } },
-    @{Name="Launch to 'This PC'"; Tag="UI"; State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name="LaunchTo"});
-      Do={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "LaunchTo" -Value 1 };
-      Undo={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "LaunchTo" -Value 2 } },
-    @{Name="Classic Context Menu"; Tag="UI"; State=@(@{Key="HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"});
+    @{Name="Dark Mode (System)"; Tag="UI"; NeedsExplorerRestart=$true;
+      Desc="Switches Windows shell/taskbar theme to Dark Mode.";
+      State=@(@{Reg="HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; Name="SystemUsesLightTheme"});
+      Do={ $p = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "SystemUsesLightTheme" -Value 0 };
+      Undo={ $p = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "SystemUsesLightTheme" -Value 1 } },
+    @{Name="Dark Mode (Apps)"; Tag="UI"; NeedsExplorerRestart=$true;
+      Desc="Switches UWP/Win32 apps default theme to Dark Mode.";
+      State=@(@{Reg="HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; Name="AppsUseLightTheme"});
+      Do={ $p = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "AppsUseLightTheme" -Value 0 };
+      Undo={ $p = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "AppsUseLightTheme" -Value 1 } },
+    @{Name="Show Hidden Files"; Tag="UI"; NeedsExplorerRestart=$true;
+      Desc="Displays hidden files and folders in File Explorer.";
+      State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name="Hidden"});
+      Do={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "Hidden" -Value 1 };
+      Undo={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "Hidden" -Value 2 } },
+    @{Name="Show File Extensions"; Tag="UI"; NeedsExplorerRestart=$true;
+      Desc="Shows known file extensions in File Explorer (security best practice).";
+      State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name="HideFileExt"});
+      Do={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "HideFileExt" -Value 0 };
+      Undo={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "HideFileExt" -Value 1 } },
+    @{Name="Launch to 'This PC'"; Tag="UI"; NeedsExplorerRestart=$true;
+      Desc="Opens File Explorer to This PC instead of Quick Access / Home.";
+      State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name="LaunchTo"});
+      Do={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "LaunchTo" -Value 1 };
+      Undo={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "LaunchTo" -Value 2 } },
+    @{Name="Classic Context Menu"; Tag="UI"; NeedsExplorerRestart=$true;
+      Desc="Restores the full classic right-click menu on Windows 11 (Windows 11 only).";
+      State=@(@{Key="HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"});
       Do={ $k = "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"; New-Item -Path $k -Force | Out-Null; Set-Item -Path $k -Value "" };
       Undo={ Remove-Item -Path "HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}" -Recurse -Force -ErrorAction SilentlyContinue } },
-    @{Name="Align Taskbar Left"; Tag="UI"; State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name="TaskbarAl"});
-      Do={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "TaskbarAl" -Value 0 };
-      Undo={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "TaskbarAl" -Value 1 } },
-    @{Name="Hide Search Icon"; Tag="UI"; State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; Name="SearchboxTaskbarMode"});
-      Do={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search" -Name "SearchboxTaskbarMode" -Value 0 };
-      Undo={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search" -Name "SearchboxTaskbarMode" -Value 1 } },
-    @{Name="Clipboard History"; Tag="UI"; State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Clipboard"; Name="EnableClipboardHistory"});
-      Do={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Clipboard" -Name "EnableClipboardHistory" -Value 1 };
-      Undo={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Clipboard" -Name "EnableClipboardHistory" -Value 0 } }
+    @{Name="Align Taskbar Left"; Tag="UI"; NeedsExplorerRestart=$true;
+      Desc="Aligns taskbar icons to the left (Windows 11 only).";
+      State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name="TaskbarAl"});
+      Do={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "TaskbarAl" -Value 0 };
+      Undo={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "TaskbarAl" -Value 1 } },
+    @{Name="Hide Search Icon"; Tag="UI"; NeedsExplorerRestart=$true;
+      Desc="Hides the Search box/icon from the taskbar.";
+      State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; Name="SearchboxTaskbarMode"});
+      Do={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "SearchboxTaskbarMode" -Value 0 };
+      Undo={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Search"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "SearchboxTaskbarMode" -Value 1 } },
+    @{Name="Clipboard History"; Tag="UI"; NeedsExplorerRestart=$false;
+      Desc="Enables Windows Clipboard History (Win+V).";
+      State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\Clipboard"; Name="EnableClipboardHistory"});
+      Do={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Clipboard"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "EnableClipboardHistory" -Value 1 };
+      Undo={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Clipboard"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "EnableClipboardHistory" -Value 0 } }
 )
 
 $perfTweaks = @(
-    @{Name="Disable Sticky Keys"; Tag="Power"; State=@(@{Reg="HKCU:\Control Panel\Accessibility\StickyKeys"; Name="Flags"});
-      Do={ Set-ItemProperty -Path "HKCU:\Control Panel\Accessibility\StickyKeys" -Name "Flags" -Value "506" };
-      Undo={ Set-ItemProperty -Path "HKCU:\Control Panel\Accessibility\StickyKeys" -Name "Flags" -Value "510" } },
-    @{Name="Enable Hibernate"; Tag="Power"; State=@(@{Hibernate=$true});
+    @{Name="Disable Sticky Keys"; Tag="Power"; NeedsExplorerRestart=$false;
+      Desc="Disables the 5x Shift Sticky Keys prompt (takes effect after sign-out/restart).";
+      State=@(@{Reg="HKCU:\Control Panel\Accessibility\StickyKeys"; Name="Flags"});
+      Do={ $p = "HKCU:\Control Panel\Accessibility\StickyKeys"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "Flags" -Value "506" };
+      Undo={ $p = "HKCU:\Control Panel\Accessibility\StickyKeys"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "Flags" -Value "510" } },
+    @{Name="Enable Hibernate"; Tag="Power"; NeedsExplorerRestart=$false;
+      Desc="Enables Windows Hibernate (creates hiberfil.sys).";
+      State=@(@{Hibernate=$true});
       Do={ powercfg /hibernate on };
       Undo={ powercfg /hibernate off } },
-    @{Name="Storage Sense"; Tag="Power"; State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy"; Name="01"});
-      Do={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy" -Name "01" -Value 1 };
-      Undo={ Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy" -Name "01" -Value 0 } },
-    @{Name="Ultimate Performance"; Tag="Power"; State=@(@{PowerPlan=$true});
+    @{Name="Storage Sense"; Tag="Power"; NeedsExplorerRestart=$false;
+      Desc="Enables automatic temporary file cleanup via Windows Storage Sense.";
+      State=@(@{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy"; Name="01"});
+      Do={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "01" -Value 1 };
+      Undo={ $p = "HKCU:\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy"; if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }; Set-ItemProperty -Path $p -Name "01" -Value 0 } },
+    @{Name="Ultimate Performance"; Tag="Power"; NeedsExplorerRestart=$false;
+      Desc="Activates Ultimate Performance power scheme (desktops/plugged-in; may be unavailable on Modern Standby laptops).";
+      State=@(@{PowerPlan=$true});
       Do={ $g = "c4e0702f-b217-4220-b268-5cbd645bac82"; if ((powercfg /list | Out-String) -notmatch $g) { powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 $g | Out-Null }; powercfg /setactive $g };
-      Undo={ powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e; powercfg /delete c4e0702f-b217-4220-b268-5cbd645bac82 } },
-    @{Name="Disable SysMain"; Tag="Power"; State=@(@{Svc="SysMain"});
-      Do={ Set-Service SysMain -StartupType Disabled -EA SilentlyContinue; Stop-Service SysMain -EA SilentlyContinue };
-      Undo={ Set-Service SysMain -StartupType Automatic; Start-Service SysMain } },
-    @{Name="Disable Game DVR"; Tag="Power"; State=@(@{Reg="HKCU:\System\GameConfigStore"; Name="GameDVR_Enabled"});
-      Do={ Set-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name "GameDVR_Enabled" -Value 0 };
-      Undo={ Set-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name "GameDVR_Enabled" -Value 1 } }
+      Undo={ $g = "c4e0702f-b217-4220-b268-5cbd645bac82"; powercfg /setactive 381b4222-f694-41f0-9685-ff5bb260df2e; if ((powercfg /list | Out-String) -match $g) { powercfg /delete $g 2>$null | Out-Null; $global:LASTEXITCODE = 0 } } },
+    @{Name="Disable SysMain"; Tag="Power"; NeedsExplorerRestart=$false;
+      Desc="Stops and disables SysMain (Superfetch) preloading service.";
+      State=@(@{Svc="SysMain"});
+      Do={ if (Get-Service SysMain -ErrorAction SilentlyContinue) { Stop-Service SysMain -Force -ErrorAction Stop; Set-Service SysMain -StartupType Disabled -ErrorAction Stop } };
+      Undo={ if (Get-Service SysMain -ErrorAction SilentlyContinue) { Set-Service SysMain -StartupType Automatic -ErrorAction Stop; Start-Service SysMain -ErrorAction Stop } } },
+    @{Name="Disable Game DVR"; Tag="Power"; NeedsExplorerRestart=$false;
+      Desc="Disables Xbox Game DVR background recording and capture policies.";
+      State=@(
+          @{Reg="HKCU:\System\GameConfigStore"; Name="GameDVR_Enabled"},
+          @{Reg="HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR"; Name="AppCaptureEnabled"},
+          @{Reg="HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR"; Name="AllowGameDVR"}
+      );
+      Do={
+          foreach ($k in @("HKCU:\System\GameConfigStore", "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR", "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR")) { if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force | Out-Null } }
+          Set-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name "GameDVR_Enabled" -Value 0
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR" -Name "AppCaptureEnabled" -Value 0
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR" -Name "AllowGameDVR" -Value 0
+      };
+      Undo={
+          foreach ($k in @("HKCU:\System\GameConfigStore", "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR")) { if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force | Out-Null } }
+          Set-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name "GameDVR_Enabled" -Value 1
+          Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR" -Name "AppCaptureEnabled" -Value 1
+          if (Test-Path -LiteralPath "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR") { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR" -Name "AllowGameDVR" -Force -ErrorAction SilentlyContinue }
+      } }
 )
-
 Add-TweakGroup -Title "Essential Privacy" -Tweaks $essentialTweaks -Color "#F85149"
 Add-TweakGroup -Title "Interface Explorer" -Tweaks $uiTweaks -Color "#58A6FF"
 Add-TweakGroup -Title "Performance Power" -Tweaks $perfTweaks -Color "#3FB950"
+
+function Update-TweakSnapshotBadge {
+    $snapNames = @()
+    if (Test-Path -LiteralPath "HKCU:\Software\VDOWNS\TweakState") {
+        try { $snapNames = @((Get-Item -LiteralPath "HKCU:\Software\VDOWNS\TweakState").GetValueNames()) } catch { $snapNames = @() }
+    }
+    foreach ($t in $script:TweakList) {
+        if ($t.Check) {
+            $t.Check.Content = if ($snapNames -contains $t.Name) { "$($t.Name)  [Snapshot saved]" } else { $t.Name }
+        }
+    }
+}
 
 # Apply / revert the selected tweaks (background task; see Invoke-VdTweakBatch)
 function Start-TweakBatch {
@@ -2789,26 +3021,50 @@ function Start-TweakBatch {
         [System.Windows.MessageBox]::Show("No tweaks selected$(if ($Mode -eq 'Revert') { ' to revert' }).", "Info", "OK", "Information")
         return
     }
+    $needsExp = @($selected | Where-Object { $_.NeedsExplorerRestart }).Count -gt 0
+    $expNote = if ($needsExp) { "`nWindows Explorer will briefly restart to apply UI changes." } else { "" }
+    $verbTitle = if ($Mode -eq 'Apply') { 'Apply Tweaks' } else { 'Revert Tweaks' }
+    $confirm = [System.Windows.MessageBox]::Show(
+        "$(if ($Mode -eq 'Apply') { 'Apply' } else { 'Revert' }) $($selected.Count) selected tweak(s)?$expNote",
+        $verbTitle, "YesNo", "Question")
+    if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
+
     Write-AppLog "$(if ($Mode -eq 'Apply') { 'Applying' } else { 'Reverting' }) $($selected.Count) selected tweaks asynchronously..." $(if ($Mode -eq 'Apply') { 'ACTION' } else { 'WARN' })
     $window.Cursor = [System.Windows.Input.Cursors]::Wait
     $btnApplyTweaks.IsEnabled = $false
     $btnRevertTweaks.IsEnabled = $false
+    if ($btnPrimeBoost) { $btnPrimeBoost.IsEnabled = $false }
 
+    $script:LastTweakBatchTotal = $selected.Count
+    $script:LastTweakBatchMode = $Mode
     $tweakData = @(foreach ($t in $selected) {
-        @{ Name = $t.Name; ScriptStr = $(if ($Mode -eq 'Apply') { $t.Do.ToString() } else { $t.Undo.ToString() }); State = $t.State }
+        @{
+            Name                 = $t.Name
+            ScriptStr            = $(if ($Mode -eq 'Apply') { $t.Do.ToString() } else { $t.Undo.ToString() })
+            State                = $t.State
+            NeedsExplorerRestart = [bool]$t.NeedsExplorerRestart
+        }
     })
-    $onDone = if ($Mode -eq 'Apply') {
-        { param($result) $count = @($result) | Select-Object -Last 1; Complete-TweakBatch; Write-AppLog "Tweak deployment completed ($count applied)." "SUCCESS" }
-    } else {
-        { param($result) $count = @($result) | Select-Object -Last 1; Complete-TweakBatch; Write-AppLog "Tweak reversion completed ($count reverted)." "INFO" }
+    Start-VdTask 'Invoke-VdTweakBatch' @{ Tweaks = $tweakData; Mode = $Mode; SH = (New-VdTaskContext) } -OnComplete {
+        param($result)
+        $count = @($result) | Select-Object -Last 1
+        if ($null -eq $count) { $count = 0 }
+        $total = $script:LastTweakBatchTotal
+        $mode = $script:LastTweakBatchMode
+        Complete-TweakBatch
+        $lvl = if ($count -eq $total -and $total -gt 0) { 'SUCCESS' } elseif ($count -gt 0) { 'WARN' } else { 'ERROR' }
+        $verb = if ($mode -eq 'Apply') { 'applied' } else { 'reverted' }
+        Write-AppLog "Tweak batch finished ($count/$total $verb)." $lvl
     }
-    Start-VdTask 'Invoke-VdTweakBatch' @{ Tweaks = $tweakData; Mode = $Mode; SH = (New-VdTaskContext) } -OnComplete $onDone
 }
 
 function Complete-TweakBatch {
     $window.Cursor = [System.Windows.Input.Cursors]::Arrow
     $btnApplyTweaks.IsEnabled = $true
     $btnRevertTweaks.IsEnabled = $true
+    if ($btnPrimeBoost) { $btnPrimeBoost.IsEnabled = $true }
+    Update-TweakSnapshotBadge
+    Update-HealthScoreUI
 }
 
 $btnApplyTweaks.Add_Click({ Start-TweakBatch 'Apply' })
@@ -2816,8 +3072,14 @@ $btnRevertTweaks.Add_Click({ Start-TweakBatch 'Revert' })
 # =============================================================================
 # 10. FEATURES & CONFIGURATION
 # =============================================================================
+$script:IsWindowsHomeEdition = $false
+try {
+    $edId = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "EditionID" -ErrorAction SilentlyContinue).EditionID
+    if ($edId -match 'Core') { $script:IsWindowsHomeEdition = $true }
+} catch { Write-Verbose "Edition check skipped." }
+
 function Add-FeatureCard {
-    param([string]$Name, [string]$WinName, [string]$Description)
+    param([string]$Name, [string]$WinName, [string]$Description, [bool]$RequiresPro = $false)
 
     $card = New-Object System.Windows.Controls.Border
     $card.CornerRadius = [System.Windows.CornerRadius]::new(8)
@@ -2832,14 +3094,19 @@ function Add-FeatureCard {
     $cb = New-Object System.Windows.Controls.CheckBox
     $cb.VerticalAlignment = "Center"
     $cb.Margin = [System.Windows.Thickness]::new(0, 0, 15, 0)
+    $unsupported = $RequiresPro -and $script:IsWindowsHomeEdition
+    if ($unsupported) {
+        $cb.IsEnabled = $false
+        $cb.ToolTip = "Requires Windows Pro, Enterprise, or Education edition."
+    }
     [System.Windows.Controls.DockPanel]::SetDock($cb, "Right")
 
     $info = New-Object System.Windows.Controls.StackPanel
     $nameText = New-Object System.Windows.Controls.TextBlock
-    $nameText.Text = $Name
+    $nameText.Text = if ($unsupported) { "$Name (Unavailable on Home edition)" } else { $Name }
     $nameText.FontSize = 15
     $nameText.FontWeight = "SemiBold"
-    $nameText.Foreground = $textBrush
+    $nameText.Foreground = if ($unsupported) { $textDimBrush } else { $textBrush }
     $descText = New-Object System.Windows.Controls.TextBlock
     $descText.Text = $Description
     $descText.FontSize = 12
@@ -2853,7 +3120,7 @@ function Add-FeatureCard {
     $card.Child = $dockPanel
 
     if ($featureContainer) { [void]$featureContainer.Children.Add($card) }
-    [void]$script:FeatureList.Add(@{Check=$cb; WinName=$WinName; Name=$Name})
+    [void]$script:FeatureList.Add(@{ Check = $cb; WinName = $WinName; Name = $Name })
 }
 
 $targetConfigBox = $featureContainer
@@ -2866,10 +3133,10 @@ $featHeader.Foreground = $accentBrush
 $featHeader.Margin = [System.Windows.Thickness]::new(0, 5, 0, 15)
 if ($targetConfigBox) { [void]$targetConfigBox.Children.Add($featHeader) }
 
-Add-FeatureCard -Name "Hyper-V Platform" -WinName "Microsoft-Hyper-V-All" -Description "Hardware virtualization for VMs and Docker (Pro/Enterprise/Education)"
-Add-FeatureCard -Name "WSL 2 (Linux)" -WinName "Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform" -Description "Windows Subsystem for Linux + Virtual Machine Platform (required for WSL 2)"
-Add-FeatureCard -Name "Windows Sandbox" -WinName "Containers-DisposableClientVM" -Description "Isolated desktop environment for safe testing (Pro/Enterprise/Education)"
-Add-FeatureCard -Name ".NET Framework 3.5" -WinName "NetFx3" -Description "Required by legacy applications and games"
+Add-FeatureCard -Name "Hyper-V Platform" -WinName "Microsoft-Hyper-V-All" -Description "Hardware virtualization for VMs and Docker (Pro/Enterprise/Education; requires BIOS virtualization)" -RequiresPro $true
+Add-FeatureCard -Name "WSL 2 (Linux)" -WinName "Microsoft-Windows-Subsystem-Linux,VirtualMachinePlatform" -Description "Windows Subsystem for Linux + Virtual Machine Platform (run 'wsl --update' after reboot)"
+Add-FeatureCard -Name "Windows Sandbox" -WinName "Containers-DisposableClientVM" -Description "Isolated desktop environment for safe testing (Pro/Enterprise/Education)" -RequiresPro $true
+Add-FeatureCard -Name ".NET Framework 3.5" -WinName "NetFx3" -Description "Required by legacy applications and games (requires Windows Update access)"
 
 # Maintenance header
 $maintHeader = New-Object System.Windows.Controls.TextBlock
@@ -2881,7 +3148,7 @@ $maintHeader.Margin = [System.Windows.Thickness]::new(0, 25, 0, 10)
 if ($targetConfigBox) { [void]$targetConfigBox.Children.Add($maintHeader) }
 
 $maintDesc = New-Object System.Windows.Controls.TextBlock
-$maintDesc.Text = "Deep System Clean configures all cleanup categories and runs the extended Disk Cleanup utility in the background."
+$maintDesc.Text = "Deep System Clean runs Disk Cleanup for a safe allow-list of temp, cache, log, dump and superseded update categories (never touches Downloads, Recycle Bin, previous Windows installations or ESD recovery files)."
 $maintDesc.Foreground = $textDimBrush
 $maintDesc.FontSize = 13
 $maintDesc.TextWrapping = "Wrap"
@@ -2895,33 +3162,53 @@ if ($btnInstallFeatures) { $btnInstallFeatures.Add_Click({
     $list = ($names | ForEach-Object { "'$_'" }) -join ', '
     $featureScript = @"
 `$edition = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -Name EditionID -ErrorAction SilentlyContinue).EditionID
-if (`$edition -match 'Core') { Write-Output "Note: Windows `$edition (Home) does not include Hyper-V or Windows Sandbox." }
 `$restart = `$false
+`$failed = 0
 foreach (`$f in @($list)) {
+    if (`$edition -match 'Core' -and `$f -in @('Microsoft-Hyper-V-All', 'Containers-DisposableClientVM')) {
+        Write-Output "  SKIPPED: `$f is not available on Windows `$edition (Home)."
+        `$failed++
+        continue
+    }
     Write-Output "Enabling `$f ..."
     try {
         `$r = Enable-WindowsOptionalFeature -Online -FeatureName `$f -All -NoRestart -ErrorAction Stop
         if (`$r.RestartNeeded) { `$restart = `$true }
         Write-Output "  OK: `$f"
     } catch {
+        `$failed++
         Write-Output "  FAILED: `$f - `$(`$_.Exception.Message)"
     }
 }
 if (`$restart) { Write-Output 'A RESTART is required to finish enabling the selected features.' }
+if (`$failed -gt 0) { exit 1 }
+if (`$restart) { exit 3010 }
+exit 0
 "@
+    $btnInstallFeatures.IsEnabled = $false
     Write-AppLog "Enabling $($names.Count) Windows feature(s) in the background..." "ACTION"
-    Start-PSStreamingCommand $featureScript
+    Start-PSStreamingCommand -PSScript $featureScript -OnComplete {
+        param($result)
+        if ($btnInstallFeatures) { $btnInstallFeatures.IsEnabled = $true }
+        $code = @($result) | Select-Object -Last 1
+        if ($code -eq 3010) {
+            [System.Windows.MessageBox]::Show("Selected Windows features were enabled. A system restart is required to finish setup.", "Restart Required", "OK", "Information") | Out-Null
+        } elseif ($code -ne 0) {
+            [System.Windows.MessageBox]::Show("One or more Windows features failed to enable. Check the Activity Console for details.", "Feature Installation", "OK", "Warning") | Out-Null
+        }
+    }
 }) }
 
 if ($btnDeepClean) { $btnDeepClean.Add_Click({
     $result = [System.Windows.MessageBox]::Show("This will run Disk Cleanup in the background for a safe set of categories:`ntemporary files, caches, logs, crash dumps, Delivery Optimization files and superseded Windows Update files.`n`nNot touched: Downloads, Recycle Bin, previous Windows installations (rollback), Windows ESD files (Reset this PC) and language packs.`nNote: after Update Cleanup, already installed updates can no longer be uninstalled.`n`nContinue?", "Confirm Deep Clean", "YesNo", "Warning")
     if ($result -ne "Yes") { return }
+    $btnDeepClean.IsEnabled = $false
     Write-AppLog "Starting Deep System Clean..." "ACTION"
     try {
         $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches"
         # Allow-list only: user data (Downloads, Recycle Bin) and recovery data (previous
         # installations, ESD files used by "Reset this PC", language packs) are never selected.
-        # Every other handler gets its flag removed, which also clears flags set by v3.3.1.
+        # Use dedicated slot 0777 so admin/scheduled StateFlags0001 slots are never overwritten.
         $safeHandlers = @(
             "Active Setup Temp Folders", "BranchCache", "D3D Shader Cache", "Delivery Optimization Files",
             "Diagnostic Data Viewer database files", "Downloaded Program Files", "Feedback Hub Archive log files",
@@ -2933,18 +3220,22 @@ if ($btnDeepClean) { $btnDeepClean.Add_Click({
         $enabled = 0
         Get-ChildItem $regPath | ForEach-Object {
             if ($safeHandlers -contains $_.PSChildName) {
-                New-ItemProperty -Path $_.PSPath -Name "StateFlags0001" -Value 2 -PropertyType DWORD -Force | Out-Null
+                New-ItemProperty -Path $_.PSPath -Name "StateFlags0777" -Value 2 -PropertyType DWORD -Force | Out-Null
                 $enabled++
             } else {
-                Remove-ItemProperty -Path $_.PSPath -Name "StateFlags0001" -Force -ErrorAction SilentlyContinue
+                Remove-ItemProperty -Path $_.PSPath -Name "StateFlags0777" -Force -ErrorAction SilentlyContinue
             }
         }
-        Write-AppLog "Disk Cleanup categories selected: $enabled (safe allow-list)." "INFO"
-        Start-Process "cleanmgr.exe" -ArgumentList "/sagerun:1" -WindowStyle Hidden
-        Write-AppLog "Deep Clean started in background." "SUCCESS"
-    } catch { Write-AppLog "Clean Error: $($_.Exception.Message)" "ERROR" }
+        Write-AppLog "Disk Cleanup categories selected: $enabled (safe allow-list, slot 777)." "INFO"
+        Start-StreamingCommand -FileName "cleanmgr.exe" -ArgList @('/sagerun:777') -OnComplete {
+            if ($btnDeepClean) { $btnDeepClean.IsEnabled = $true }
+            Write-AppLog "Deep System Clean completed." "SUCCESS"
+        }
+    } catch {
+        if ($btnDeepClean) { $btnDeepClean.IsEnabled = $true }
+        Write-AppLog "Clean Error: $($_.Exception.Message)" "ERROR"
+    }
 }) }
-
 # =============================================================================
 # 11. DEBLOATER
 # =============================================================================
@@ -3065,8 +3356,12 @@ if ($btnRemoveBloat) { $btnRemoveBloat.Add_Click({
 # =============================================================================
 if ($btnUpdateApps) {
     $btnUpdateApps.Add_Click({
+        if (-not (Test-WingetAvailable)) { return }
+        $btnUpdateApps.IsEnabled = $false
         Write-AppLog "Starting: Update All Apps..." "ACTION"
-        Start-StreamingCommand "winget" "upgrade --all --include-unknown --accept-package-agreements --accept-source-agreements"
+        Start-StreamingCommand -FileName "winget" -ArgList @('upgrade', '--all', '--silent', '--include-unknown', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') -OnComplete {
+            if ($btnUpdateApps) { $btnUpdateApps.IsEnabled = $true }
+        }
     })
 }
 
@@ -3112,55 +3407,134 @@ Write-Host "PSWindowsUpdate $ver loaded (signature verified across $($toVerify.C
 
 if ($btnUpdateWindows) {
     $btnUpdateWindows.Add_Click({
+        $res = [System.Windows.MessageBox]::Show("Search for and install available Windows Updates now?", "Windows Update", "YesNo", "Question")
+        if ($res -ne [System.Windows.MessageBoxResult]::Yes) { return }
+        $btnUpdateWindows.IsEnabled = $false
         Write-AppLog "Starting: Windows Update..." "ACTION"
-        Start-PSStreamingCommand ($script:PSWUBootstrap + "`r`nGet-WindowsUpdate -Install -AcceptAll -IgnoreReboot")
+        $wuScript = $script:PSWUBootstrap + "`r`nGet-WindowsUpdate -Install -AcceptAll -IgnoreReboot`r`nif (Get-WURebootStatus -Silent) { Write-Output 'A system restart is required to finish installing updates.'; exit 3010 }"
+        Start-PSStreamingCommand -PSScript $wuScript -OnComplete {
+            param($result)
+            if ($btnUpdateWindows) { $btnUpdateWindows.IsEnabled = $true }
+            $code = @($result) | Select-Object -Last 1
+            if ($code -eq 3010) { [System.Windows.MessageBox]::Show("Windows Updates installed. A restart is required.", "Restart Required", "OK", "Information") | Out-Null }
+        }
     })
 }
 
 if ($btnUpdateDrivers) {
     $btnUpdateDrivers.Add_Click({
+        $res = [System.Windows.MessageBox]::Show("Search for and install available hardware driver updates via Windows Update?", "Driver Updates", "YesNo", "Question")
+        if ($res -ne [System.Windows.MessageBoxResult]::Yes) { return }
+        $btnUpdateDrivers.IsEnabled = $false
         Write-AppLog "Starting: Driver Updates..." "ACTION"
-        Start-PSStreamingCommand ($script:PSWUBootstrap + "`r`nGet-WindowsUpdate -UpdateType Driver -Install -AcceptAll -IgnoreReboot")
+        $drvScript = $script:PSWUBootstrap + "`r`nGet-WindowsUpdate -UpdateType Driver -Install -AcceptAll -IgnoreReboot`r`nif (Get-WURebootStatus -Silent) { Write-Output 'A system restart is required to finish installing driver updates.'; exit 3010 }"
+        Start-PSStreamingCommand -PSScript $drvScript -OnComplete {
+            param($result)
+            if ($btnUpdateDrivers) { $btnUpdateDrivers.IsEnabled = $true }
+            $code = @($result) | Select-Object -Last 1
+            if ($code -eq 3010) { [System.Windows.MessageBox]::Show("Driver updates installed. A restart is required.", "Restart Required", "OK", "Information") | Out-Null }
+        }
     })
 }
 
 if ($btnUpdateStore) {
     $btnUpdateStore.Add_Click({
+        if (-not (Test-WingetAvailable)) { return }
+        $btnUpdateStore.IsEnabled = $false
         Write-AppLog "Starting: MS Store Updates..." "ACTION"
-        Start-StreamingCommand "winget" "upgrade --all --accept-package-agreements --accept-source-agreements --source msstore --include-unknown"
+        Start-StreamingCommand -FileName "winget" -ArgList @('upgrade', '--all', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--source', 'msstore', '--include-unknown', '--disable-interactivity') -OnComplete {
+            if ($btnUpdateStore) { $btnUpdateStore.IsEnabled = $true }
+        }
     })
 }
 
 if ($btnRepairSfc) {
     $btnRepairSfc.Add_Click({
+        $btnRepairSfc.IsEnabled = $false
         Write-AppLog "Starting: SFC Scan..." "ACTION"
-        Start-StreamingCommand "sfc" "/scannow"
+        Start-StreamingCommand -FileName "sfc" -ArgList @('/scannow') -OnComplete {
+            if ($btnRepairSfc) { $btnRepairSfc.IsEnabled = $true }
+        }
     })
 }
 
 if ($btnRepairDism) {
     $btnRepairDism.Add_Click({
+        $btnRepairDism.IsEnabled = $false
         Write-AppLog "Starting: DISM Repair..." "ACTION"
-        Start-StreamingCommand "dism" "/Online /Cleanup-Image /RestoreHealth"
+        Start-StreamingCommand -FileName "dism" -ArgList @('/Online', '/Cleanup-Image', '/RestoreHealth') -OnComplete {
+            if ($btnRepairDism) { $btnRepairDism.IsEnabled = $true }
+        }
     })
 }
 
 if ($btnResetNetwork) {
     $btnResetNetwork.Add_Click({
+        $res = [System.Windows.MessageBox]::Show("This will flush DNS, reset Winsock and reset the TCP/IP stack (static IP/DNS settings may be cleared and a reboot is recommended).`nContinue?", "Reset Network Stack", "YesNo", "Warning")
+        if ($res -ne [System.Windows.MessageBoxResult]::Yes) { return }
+        $btnResetNetwork.IsEnabled = $false
         Write-AppLog "Starting: Network Reset..." "ACTION"
-        Start-PSStreamingCommand 'ipconfig /flushdns; netsh winsock reset; netsh int ip reset; Write-Host "Network stack reset complete. Please reboot."'
+        $netScript = @'
+$failed = 0
+ipconfig /flushdns; if ($LASTEXITCODE -ne 0) { $failed++ }
+netsh winsock reset; if ($LASTEXITCODE -ne 0) { $failed++ }
+netsh int ip reset; if ($LASTEXITCODE -ne 0) { $failed++ }
+if ($failed -gt 0) { Write-Host "Network reset finished with $failed error(s)."; exit 1 }
+Write-Host "Network stack reset complete. Please reboot."
+exit 0
+'@
+        Start-PSStreamingCommand -PSScript $netScript -OnComplete {
+            if ($btnResetNetwork) { $btnResetNetwork.IsEnabled = $true }
+        }
     })
 }
 
 if ($btnFixUpdates) {
     $btnFixUpdates.Add_Click({
-        $result = [System.Windows.MessageBox]::Show("This will forcibly reset Windows Update components.`nContinue?", "Emergency Fix", "YesNo", "Warning")
-        if ($result -ne "Yes") { return }
+        $result = [System.Windows.MessageBox]::Show("This will stop Windows Update services, archive SoftwareDistribution and catroot2 to timestamped .bak folders, and restart the services.`nContinue?", "Emergency Fix", "YesNo", "Warning")
+        if ($result -ne [System.Windows.MessageBoxResult]::Yes) { return }
+        $btnFixUpdates.IsEnabled = $false
         Write-AppLog "Starting: Emergency WU Fix..." "WARN"
-        Start-PSStreamingCommand 'Stop-Service wuauserv -Force; Stop-Service cryptSvc -Force; Stop-Service bits -Force; Remove-Item "C:\\Windows\\SoftwareDistribution" -Recurse -Force; Start-Service wuauserv; Start-Service cryptSvc; Start-Service bits; Write-Host "WU components successfully purged and reset."'
+        $fixScript = @'
+$ErrorActionPreference = 'Stop'
+$svcs = @('wuauserv', 'cryptSvc', 'bits', 'msiserver', 'UsoSvc', 'DoSvc')
+$wasRunning = @()
+$failed = 0
+try {
+    foreach ($s in $svcs) {
+        $obj = Get-Service -Name $s -ErrorAction SilentlyContinue
+        if ($obj -and $obj.Status -eq 'Running') {
+            $wasRunning += $s
+            try { Stop-Service -Name $s -Force -ErrorAction Stop } catch { Write-Host "Warning stopping ${s}: $($_.Exception.Message)" }
+        }
+    }
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    foreach ($dir in @((Join-Path $env:SystemRoot 'SoftwareDistribution'), (Join-Path $env:SystemRoot 'System32\catroot2'))) {
+        if (Test-Path -LiteralPath $dir) {
+            $bak = "${dir}.bak_${stamp}"
+            try {
+                Rename-Item -LiteralPath $dir -NewName (Split-Path $bak -Leaf) -ErrorAction Stop
+                Write-Host "Archived $dir -> $bak"
+            } catch {
+                $failed++
+                Write-Host "FAILED to archive ${dir}: $($_.Exception.Message)"
+            }
+        }
+    }
+} finally {
+    foreach ($s in $wasRunning) {
+        try { Start-Service -Name $s -ErrorAction Stop } catch { Write-Host "Warning restarting ${s}: $($_.Exception.Message)" }
+    }
+}
+if ($failed -gt 0) { Write-Host "WU reset finished with $failed error(s)."; exit 1 }
+Write-Host "WU components successfully reset."
+exit 0
+'@
+        Start-PSStreamingCommand -PSScript $fixScript -OnComplete {
+            if ($btnFixUpdates) { $btnFixUpdates.IsEnabled = $true }
+        }
     })
 }
-
 # =============================================================================
 # 13. BACKUP & RESTORE CENTER
 # =============================================================================
@@ -3174,14 +3548,14 @@ if ($btnExportProfile) {
         if ($sfd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             try {
                 $profileObj = @{
-                    Version = "3.1"
-                    Date = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
-                    SelectedApps = @($script:InstallList | Where-Object { $_.Check.IsChecked } | ForEach-Object { @{ Id = $_.Id; Name = $_.Name } })
-                    SelectedTweaks = @($script:TweakList | Where-Object { $_.Check.IsChecked } | ForEach-Object { $_.Name })
+                    Version         = $script:VdownsVersion
+                    Date            = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+                    SelectedApps    = @($script:InstallList | Where-Object { $_.Check.IsChecked } | ForEach-Object { @{ Id = $_.Id; Name = $_.Name } })
+                    SelectedTweaks  = @($script:TweakList | Where-Object { $_.Check.IsChecked } | ForEach-Object { $_.Name })
                     SelectedDebloat = @($script:DebloatList | Where-Object { $_.Check.IsChecked } | ForEach-Object { $_.Name })
                 }
                 $jsonStr = $profileObj | ConvertTo-Json -Depth 5
-                Set-Content -Path $sfd.FileName -Value $jsonStr -Encoding UTF8
+                Set-Content -Path $sfd.FileName -Value $jsonStr -Encoding UTF8 -ErrorAction Stop
                 Write-AppLog "Profile exported to: $($sfd.FileName)" "SUCCESS"
                 [System.Windows.MessageBox]::Show("Profile saved successfully!`nPath: $($sfd.FileName)", "Profile Saved", "OK", "Information")
             } catch {
@@ -3198,10 +3572,22 @@ if ($btnImportProfile) {
         $ofd.Filter = "VDOWNS Profile (*.vdowns)|*.vdowns|JSON Files (*.json)|*.json"
         if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             try {
-                $rawJson = Get-Content -Path $ofd.FileName -Raw -Encoding UTF8 | ConvertFrom-Json
+                $rawJson = Get-Content -LiteralPath $ofd.FileName -Raw -Encoding UTF8 | ConvertFrom-Json
+                $props = @($rawJson.PSObject.Properties.Name)
+                if (($props -notcontains 'SelectedApps') -and ($props -notcontains 'SelectedTweaks') -and ($props -notcontains 'SelectedDebloat')) {
+                    throw "File is not a valid VDOWNS profile (missing SelectedApps/SelectedTweaks/SelectedDebloat)."
+                }
+
+                # Reset current selections before applying profile
+                foreach ($item in $script:InstallList) { $item.Check.IsChecked = $false }
+                foreach ($t in $script:TweakList)      { $t.Check.IsChecked = $false }
+                foreach ($d in $script:DebloatList)    { $d.Check.IsChecked = $false }
 
                 # Check matching apps (support both raw ID list and object list)
-                $importedApps = @($rawJson.SelectedApps | ForEach-Object { if ($_.Id) { $_.Id } else { $_ } })
+                $importedApps = @()
+                if ($null -ne $rawJson.SelectedApps) {
+                    $importedApps = @($rawJson.SelectedApps | Where-Object { $_ } | ForEach-Object { if ($_.Id) { "$($_.Id)" } else { "$_" } })
+                }
                 $appCount = 0
                 foreach ($item in $script:InstallList) {
                     if ($importedApps -contains $item.Id) {
@@ -3209,24 +3595,28 @@ if ($btnImportProfile) {
                         $appCount++
                     }
                 }
+                Update-AppSelectionState
 
-                # Check matching tweaks
-                $importedTweaks = @($rawJson.SelectedTweaks)
+                $importedTweaks = if ($null -ne $rawJson.SelectedTweaks) { @($rawJson.SelectedTweaks | Where-Object { $_ }) } else { @() }
+                $tweakCount = 0
                 foreach ($t in $script:TweakList) {
-                    if ($importedTweaks -contains $t.Name) { $t.Check.IsChecked = $true }
+                    if ($importedTweaks -contains $t.Name) { $t.Check.IsChecked = $true; $tweakCount++ }
                 }
 
-                # Check matching debloat
-                $importedDebloat = @($rawJson.SelectedDebloat)
+                $importedDebloat = if ($null -ne $rawJson.SelectedDebloat) { @($rawJson.SelectedDebloat | Where-Object { $_ }) } else { @() }
+                $debloatCount = 0
                 foreach ($d in $script:DebloatList) {
-                    if ($importedDebloat -contains $d.Name) { $d.Check.IsChecked = $true }
+                    if ($importedDebloat -contains $d.Name) { $d.Check.IsChecked = $true; $debloatCount++ }
                 }
 
-                Write-AppLog "Profile imported from: $($ofd.FileName) ($appCount apps selected)" "SUCCESS"
+                $missingApps = @($importedApps | Where-Object { $id = $_; ($script:InstallList | Where-Object { $_.Id -eq $id }).Count -eq 0 }).Count
+                $missNote = if ($missingApps -gt 0) { "`n($missingApps app ID(s) from the profile were not found in the current catalog.)" } else { "" }
+                Write-AppLog "Profile imported from: $($ofd.FileName) ($appCount apps, $tweakCount tweaks, $debloatCount debloat)" "SUCCESS"
                 Show-Page "install"
-                [System.Windows.MessageBox]::Show("Profile imported successfully!`n$appCount apps and corresponding tweaks/debloat selected.`nClick INSTALL SELECTED to begin installation.", "Profile Loaded", "OK", "Information")
+                [System.Windows.MessageBox]::Show("Profile imported successfully!`nApps: $appCount | Tweaks: $tweakCount | Debloat: $debloatCount$missNote`nClick INSTALL SELECTED to begin installation.", "Profile Loaded", "OK", "Information")
             } catch {
                 Write-AppLog "Failed to import profile: $($_.Exception.Message)" "ERROR"
+                [System.Windows.MessageBox]::Show("Could not import profile:`n$($_.Exception.Message)", "Import Error", "OK", "Error")
             }
         }
     })
@@ -3249,16 +3639,22 @@ if ($btnExportUnattendedScript) {
                 $debloatPatterns = @($selectedDebloatItems | ForEach-Object { $_.Pat } | ForEach-Object { $_ })
                 $debloatLines = ($debloatPatterns | ForEach-Object { "    '" + ($_ -replace "'", "''") + "'" }) -join "`r`n"
 
-                # Embed the exact Do block the GUI runs for every selected tweak
+                # Embed the exact Do block the GUI runs for every selected tweak (plus parent registry key creation)
                 $tweakBlocks = foreach ($t in $selectedTweakItems) {
                     $tn = $t.Name -replace "'", "''"
                     $body = $t.Do.ToString().Trim()
+                    $regPaths = @($t.State | Where-Object { $_ -and $_.Reg } | ForEach-Object { $_.Reg } | Sort-Object -Unique)
+                    $prepLines = ($regPaths | ForEach-Object {
+                        $rp = $_ -replace "'", "''"
+                        "        if (-not (Test-Path -LiteralPath '$rp')) { New-Item -Path '$rp' -Force | Out-Null }"
+                    }) -join "`r`n"
+                    $prepBlock = if ($prepLines) { "$prepLines`r`n" } else { "" }
 @"
 try {
     Write-Host 'Applying: $tn' -ForegroundColor Cyan
     & {
         `$ErrorActionPreference = 'Stop'
-        $body
+$prepBlock        $body
     }
     `$tweaksApplied++
 } catch {
@@ -3280,6 +3676,8 @@ if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]:
     Exit
 }
 
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host "   VDOWNS PRIME - Standalone Unattended Deployment Engine  " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -3287,9 +3685,10 @@ Write-Host "==========================================================" -Foregro
 # 1. Restore Point
 try {
     Write-Host "`n[1/4] Creating System Restore Point..." -ForegroundColor Yellow
-    Enable-ComputerRestore -Drive "C:\" -ErrorAction SilentlyContinue
-    Checkpoint-Computer -Description "VDOWNS_Automated_Setup" -RestorePointType "MODIFY_SETTINGS" -ErrorAction SilentlyContinue
-    Write-Host "Restore point initiated." -ForegroundColor Green
+    `$sysDrive = if (`$env:SystemDrive) { "`$(`$env:SystemDrive)\" } else { "C:\" }
+    Enable-ComputerRestore -Drive `$sysDrive -ErrorAction Stop
+    Checkpoint-Computer -Description "VDOWNS_Automated_Setup" -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop
+    Write-Host "Restore point created." -ForegroundColor Green
 } catch {
     Write-Host "Restore point skipped: `$(`$_.Exception.Message)" -ForegroundColor DarkGray
 }
@@ -3299,10 +3698,17 @@ Write-Host "`n[2/4] Installing Applications via Winget..." -ForegroundColor Yell
 `$appsToInstall = @(
 $appsLines
 )
-foreach (`$appId in `$appsToInstall) {
-    if ([string]::IsNullOrWhiteSpace(`$appId)) { continue }
-    Write-Host "Installing `$appId..." -ForegroundColor Cyan
-    winget install --id `$appId -e --silent --accept-source-agreements --accept-package-agreements --disable-interactivity
+if (`$appsToInstall.Count -gt 0 -and -not (Get-Command winget -ErrorAction SilentlyContinue)) {
+    Write-Host "Winget not found - skipping application installs." -ForegroundColor Red
+} else {
+    foreach (`$appId in `$appsToInstall) {
+        if ([string]::IsNullOrWhiteSpace(`$appId)) { continue }
+        Write-Host "Installing `$appId..." -ForegroundColor Cyan
+        winget install --id `$appId -e --silent --accept-source-agreements --accept-package-agreements --disable-interactivity
+        if (`$LASTEXITCODE -ne 0 -and `$LASTEXITCODE -notin @(-1978335135, -1978335189, 3010, 1641)) {
+            Write-Host "  Failed (`$LASTEXITCODE): `$appId" -ForegroundColor Red
+        }
+    }
 }
 
 # 3. System Tweaks Execution
@@ -3316,7 +3722,7 @@ Write-Host "`n[4/4] Removing Selected Bloatware Packages..." -ForegroundColor Ye
 $debloatLines
 )
 foreach (`$pattern in `$debloatPatterns) {
-    `$found = @(Get-AppxPackage -AllUsers -Name `$pattern -EA SilentlyContinue)
+    `$found = @(Get-AppxPackage -AllUsers -Name `$pattern -EA SilentlyContinue | Where-Object { -not `$_.NonRemovable -and -not `$_.IsFramework })
     foreach (`$pkg in `$found) {
         Write-Host "Removing: `$(`$pkg.Name)" -ForegroundColor Cyan
         try { Remove-AppxPackage -Package `$pkg.PackageFullName -AllUsers -ErrorAction Stop }
@@ -3352,7 +3758,7 @@ if ($btnBackupConfig) {
         Write-AppLog "Starting AppData Configuration Backup in background..." "ACTION"
         $btnBackupConfig.IsEnabled = $false
 
-        Start-VdTask 'Invoke-VdConfigBackup' @{ DestZip = $destZip; SH = (New-VdTaskContext) } -OnComplete { $btnBackupConfig.IsEnabled = $true }
+        Start-VdTask 'Invoke-VdConfigBackup' @{ DestZip = $destZip; SH = (New-VdTaskContext) } -OnComplete { if ($btnBackupConfig) { $btnBackupConfig.IsEnabled = $true } }
     })
 }
 
@@ -3376,14 +3782,16 @@ if ($btnRestoreConfig) {
             "SSH_Config"                       = "SSH config"
             "vscode_extensions.txt"            = "VS Code extension list (extensions will be installed from the Marketplace)"
         }
+        $zipPeek = $null
         try {
             Add-Type -AssemblyName System.IO.Compression.FileSystem
             $zipPeek = [System.IO.Compression.ZipFile]::OpenRead($srcZip)
             $topNames = @($zipPeek.Entries | ForEach-Object { ($_.FullName -replace '\\', '/').Split('/')[0] } | Sort-Object -Unique)
-            $zipPeek.Dispose()
         } catch {
             Write-AppLog "Cannot read backup archive: $($_.Exception.Message)" "ERROR"
             return
+        } finally {
+            if ($zipPeek) { $zipPeek.Dispose() }
         }
         $found = @($knownItems.Keys | Where-Object { $topNames -contains $_ } | ForEach-Object { " - " + $knownItems[$_] })
         if ($found.Count -eq 0) {
@@ -3397,7 +3805,7 @@ if ($btnRestoreConfig) {
         Write-AppLog "Restoring AppData Configuration Backup in background..." "WARN"
         $btnRestoreConfig.IsEnabled = $false
 
-        Start-VdTask 'Invoke-VdConfigRestore' @{ SrcZip = $srcZip; SH = (New-VdTaskContext) } -OnComplete { $btnRestoreConfig.IsEnabled = $true }
+        Start-VdTask 'Invoke-VdConfigRestore' @{ SrcZip = $srcZip; SH = (New-VdTaskContext) } -OnComplete { if ($btnRestoreConfig) { $btnRestoreConfig.IsEnabled = $true } }
     })
 }
 
@@ -3409,8 +3817,11 @@ if ($btnWingetExport) {
         $sfd.Filter = "JSON Files (*.json)|*.json"
         $sfd.FileName = "Winget_Installed_$(Get-Date -Format 'yyyyMMdd').json"
         if ($sfd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $btnWingetExport.IsEnabled = $false
             Write-AppLog "Exporting Winget package list..." "ACTION"
-            Start-StreamingCommand "winget" "export -o `"$($sfd.FileName)`" --accept-source-agreements"
+            Start-StreamingCommand -FileName "winget" -ArgList @('export', '-o', $sfd.FileName, '--accept-source-agreements', '--disable-interactivity') -OnComplete {
+                if ($btnWingetExport) { $btnWingetExport.IsEnabled = $true }
+            }
         }
     })
 }
@@ -3422,12 +3833,16 @@ if ($btnWingetImport) {
         $ofd = New-Object System.Windows.Forms.OpenFileDialog
         $ofd.Filter = "JSON Files (*.json)|*.json"
         if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+            $confirm = [System.Windows.MessageBox]::Show("Import and install all packages listed in:`n$($ofd.FileName)`n`nOnly import manifests you trust. Continue?", "Confirm Winget Import", "YesNo", "Warning")
+            if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
+            $btnWingetImport.IsEnabled = $false
             Write-AppLog "Importing Winget package list..." "ACTION"
-            Start-StreamingCommand "winget" "import -i `"$($ofd.FileName)`" --accept-package-agreements --accept-source-agreements"
+            Start-StreamingCommand -FileName "winget" -ArgList @('import', '-i', $ofd.FileName, '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') -OnComplete {
+                if ($btnWingetImport) { $btnWingetImport.IsEnabled = $true }
+            }
         }
     })
 }
-
 # =============================================================================
 # 13B. PC HEALTH SCORE & 1-CLICK PRIME OPTIMIZATION
 # =============================================================================
@@ -3456,7 +3871,8 @@ function Get-SystemHealthScore {
     # 3. GameDVR
     try {
         $g = (Get-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name "GameDVR_Enabled" -EA SilentlyContinue).GameDVR_Enabled
-        if ($g -eq 1) {
+        $cap = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR" -Name "AppCaptureEnabled" -EA SilentlyContinue).AppCaptureEnabled
+        if ($g -eq 1 -or $cap -eq 1) {
             $score -= 10
             [void]$deductions.Add("Xbox GameDVR background recorder active (-10)")
         }
@@ -3474,10 +3890,11 @@ function Get-SystemHealthScore {
     # 5. Restore Point Check (Instant Registry Lookup)
     try {
         $rpReg = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
+        $rpDisabled = (Get-ItemProperty -Path $rpReg -Name "RPSessionInterval" -ErrorAction SilentlyContinue).RPSessionInterval
         $lastSeq = (Get-ItemProperty -Path $rpReg -Name "LastSequenceNumber" -ErrorAction SilentlyContinue).LastSequenceNumber
-        if ($null -eq $lastSeq -or $lastSeq -le 0) {
+        if ($rpDisabled -eq 0 -or $null -eq $lastSeq -or $lastSeq -le 0) {
             $score -= 10
-            [void]$deductions.Add("No recent System Restore Point found (-10)")
+            [void]$deductions.Add("System Protection disabled or no restore point recorded (-10)")
         }
     } catch { Write-Verbose "Health check skipped: $($_.Exception.Message)" }
 
@@ -3498,6 +3915,11 @@ function Update-HealthScoreUI {
     $res = Get-SystemHealthScore
     if ($lblHealthScore) {
         $lblHealthScore.Text = "$($res.Score)/100"
+        $lblHealthScore.ToolTip = if ($res.Deductions.Count -gt 0) {
+            "Deductions:`n - " + ($res.Deductions -join "`n - ")
+        } else {
+            "All 6 baseline checks passed."
+        }
         if ($res.Score -ge 80) {
             $lblHealthScore.Foreground = (Get-VdBrush "#3FB950")
         } elseif ($res.Score -ge 50) {
@@ -3517,34 +3939,51 @@ if ($btnRefreshHealth) {
 
 if ($btnPrimeBoost) {
     $btnPrimeBoost.Add_Click({
-        $msg = "⚡ PRIME 1-CLICK SYSTEM OPTIMIZATION`n`nThis action will safely apply recommended system baselines:`n1. Create a System Restore Point ('VDOWNS_PrimeBoost')`n2. Disable Windows Telemetry & DiagTrack background data collection`n3. Disable Xbox Game DVR background recording`n4. Disable SysMain Superfetch SSD thrashing`n5. Enable file extensions and Dark Mode`n6. Purge temporary Windows cache`n`nDo you want to proceed?"
+        $msg = "⚡ PRIME 1-CLICK SYSTEM OPTIMIZATION`n`nThis action will safely apply recommended system baselines (with Revert snapshots):`n1. Create a System Restore Point ('VDOWNS_PrimeBoost')`n2. Disable Windows Telemetry & DiagTrack background data collection`n3. Disable Xbox Game DVR background recording`n4. Disable SysMain Superfetch`n5. Enable file extensions and Dark Mode`n6. Safely purge temporary Windows cache`n`nDo you want to proceed?"
         $res = [System.Windows.MessageBox]::Show($msg, "Confirm Prime Optimization", "YesNo", "Question")
         if ($res -ne [System.Windows.MessageBoxResult]::Yes) { return }
 
         Write-AppLog "Executing 1-Click Prime Optimization pipeline..." "ACTION"
         $btnPrimeBoost.IsEnabled = $false
+        if ($btnApplyTweaks) { $btnApplyTweaks.IsEnabled = $false }
+        if ($btnRevertTweaks) { $btnRevertTweaks.IsEnabled = $false }
 
         Start-VdTask 'Invoke-VdPrimeBoost' @{ SH = (New-VdTaskContext) } -OnComplete {
-            $btnPrimeBoost.IsEnabled = $true
+            if ($btnPrimeBoost) { $btnPrimeBoost.IsEnabled = $true }
+            if ($btnApplyTweaks) { $btnApplyTweaks.IsEnabled = $true }
+            if ($btnRevertTweaks) { $btnRevertTweaks.IsEnabled = $true }
+            Update-TweakSnapshotBadge
             Update-HealthScoreUI
             Write-AppLog "Health score refreshed after Prime Optimization." "INFO"
         }
     })
 }
-
 # =============================================================================
 # 13C. DNS OPTIMIZER & LATENCY BENCHMARK
 # =============================================================================
 function Get-ActivePhysicalAdapter {
-    @(Get-NetAdapter | Where-Object { $_.Status -eq "Up" -and $_.InterfaceDescription -notmatch "Virtual|Hyper-V|Loopback|WSL|VPN|TAP|PANGP|WireGuard|Tailscale|ZeroTier" })
+    $excludePattern = "Virtual|Hyper-V|Loopback|WSL|VPN|TAP|PANGP|WireGuard|Tailscale|ZeroTier|Wintun|CloudflareWARP|NordLynx|VMware|VMnet|AnyConnect|Hamachi|Bluetooth"
+    $phys = @(Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Up" -and $_.InterfaceDescription -notmatch $excludePattern })
+    if ($phys.Count -gt 0) { return $phys }
+    # Fallback for VMs whose sole primary NIC is virtual
+    @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq "Up" -and $_.InterfaceDescription -notmatch $excludePattern })
 }
 
-# IPv4 + IPv6 pairs: setting only IPv4 left the router's IPv6 resolver in use on dual-stack networks
+function Update-ActiveDnsAdapterLabel {
+    try {
+        $actAdapters = Get-ActivePhysicalAdapter
+        if ($lblActiveDnsAdapter) {
+            $lblActiveDnsAdapter.Text = if ($actAdapters.Count -gt 0) { "Active: " + (($actAdapters | ForEach-Object { $_.Name }) -join ", ") } else { "Active: None detected" }
+        }
+    } catch { Write-Verbose "Active adapter label not updated: $($_.Exception.Message)" }
+}
+
+# IPv4 and IPv6 are kept separate so IPv6-disabled adapters still apply IPv4 DNS cleanly
 $script:DnsProviders = [ordered]@{
-    "Cloudflare (1.1.1.1 / 1.0.0.1) - Privacy & Low Latency"        = @("1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001")
-    "Google Public DNS (8.8.8.8 / 8.8.4.4) - Fast & Reliable"        = @("8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844")
-    "AdGuard DNS (94.140.14.14 / 94.140.15.15) - Ad & Tracker Block" = @("94.140.14.14", "94.140.15.15", "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff")
-    "Quad9 (9.9.9.9 / 149.112.112.112) - Malware Threat Protection"  = @("9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9")
+    "Cloudflare (1.1.1.1 / 1.0.0.1) - Privacy & Low Latency"        = @{ V4 = @("1.1.1.1", "1.0.0.1");           V6 = @("2606:4700:4700::1111", "2606:4700:4700::1001") }
+    "Google Public DNS (8.8.8.8 / 8.8.4.4) - Fast & Reliable"        = @{ V4 = @("8.8.8.8", "8.8.4.4");           V6 = @("2001:4860:4860::8888", "2001:4860:4860::8844") }
+    "AdGuard DNS (94.140.14.14 / 94.140.15.15) - Ad & Tracker Block" = @{ V4 = @("94.140.14.14", "94.140.15.15"); V6 = @("2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff") }
+    "Quad9 (9.9.9.9 / 149.112.112.112) - Malware Threat Protection"  = @{ V4 = @("9.9.9.9", "149.112.112.112");   V6 = @("2620:fe::fe", "2620:fe::9") }
 }
 
 if ($cbDnsProvider) {
@@ -3553,87 +3992,133 @@ if ($cbDnsProvider) {
     $cbDnsProvider.SelectedIndex = 0
 }
 
-try {
-    $actAdapters = Get-ActivePhysicalAdapter
-    if ($actAdapters.Count -gt 0 -and $lblActiveDnsAdapter) {
-        $lblActiveDnsAdapter.Text = "Active: " + (($actAdapters | ForEach-Object { $_.Name }) -join ", ")
-    }
-} catch { Write-Verbose "Active adapter label not updated: $($_.Exception.Message)" }
+Update-ActiveDnsAdapterLabel
 
 if ($btnApplyDns) {
     $btnApplyDns.Add_Click({
         $adapters = Get-ActivePhysicalAdapter
+        Update-ActiveDnsAdapterLabel
         if ($adapters.Count -eq 0) {
             Write-AppLog "No active physical network adapter detected." "ERROR"
+            [System.Windows.MessageBox]::Show("No active physical network adapter detected.", "DNS", "OK", "Warning") | Out-Null
             return
         }
         $selectedKey = $cbDnsProvider.SelectedItem
-        $servers = $script:DnsProviders[$selectedKey]
-        if (-not $servers) { return }
-        $ok = @(); $failed = @()
+        $provider = $script:DnsProviders[$selectedKey]
+        if (-not $provider) { return }
+        $ok = @(); $failed = @(); $appliedList = @()
         foreach ($a in $adapters) {
+            $ipv6On = $false
+            try {
+                $b6 = Get-NetAdapterBinding -Name $a.Name -ComponentID 'ms_tcpip6' -ErrorAction SilentlyContinue
+                $ipv6On = [bool]($b6 -and $b6.Enabled)
+            } catch { $ipv6On = $false }
+
+            $servers = if ($ipv6On) { @($provider.V4) + @($provider.V6) } else { @($provider.V4) }
             try {
                 Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses $servers -ErrorAction Stop
-                $ok += $a.Name
+                $ok += "$($a.Name)$(if ($ipv6On) { ' (IPv4+IPv6)' } else { ' (IPv4)' })"
+                $appliedList = $servers
             } catch {
-                $failed += "$($a.Name): $($_.Exception.Message)"
+                # Fallback to IPv4-only if dual-stack call fails on an adapter
+                if ($ipv6On) {
+                    try {
+                        Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ServerAddresses $provider.V4 -ErrorAction Stop
+                        $ok += "$($a.Name) (IPv4 only)"
+                        $appliedList = $provider.V4
+                        Write-AppLog "IPv6 DNS skipped on '$($a.Name)'; applied IPv4 only." "WARN"
+                    } catch {
+                        $failed += "$($a.Name): $($_.Exception.Message)"
+                    }
+                } else {
+                    $failed += "$($a.Name): $($_.Exception.Message)"
+                }
             }
         }
         try { Clear-DnsClientCache -ErrorAction Stop } catch { Write-AppLog "Could not flush the DNS cache: $($_.Exception.Message)" "WARN" }
-        if ($ok.Count -gt 0) { Write-AppLog "DNS set to $selectedKey on: $($ok -join ', ') (IPv4 + IPv6)." "SUCCESS" }
+        if ($ok.Count -gt 0) { Write-AppLog "DNS set to $selectedKey on: $($ok -join ', ')." "SUCCESS" }
         foreach ($f in $failed) { Write-AppLog "DNS change failed on $f" "ERROR" }
+        $shownServers = if ($appliedList.Count -gt 0) { $appliedList } else { $provider.V4 }
         $summary = if ($failed.Count -eq 0) { "DNS updated on: $($ok -join ', ')" } else { "Updated: $($ok -join ', ')`nFailed: $($failed.Count) adapter(s) - see the log." }
-        [System.Windows.MessageBox]::Show("$summary`n`nServers:`n$($servers -join "`n")", "DNS", "OK", $(if ($failed.Count -eq 0) { "Information" } else { "Warning" })) | Out-Null
+        [System.Windows.MessageBox]::Show("$summary`n`nServers:`n$($shownServers -join "`n")", "DNS", "OK", $(if ($failed.Count -eq 0) { "Information" } else { "Warning" })) | Out-Null
     })
 }
 
 if ($btnResetDns) {
     $btnResetDns.Add_Click({
         $adapters = Get-ActivePhysicalAdapter
-        if ($adapters.Count -eq 0) { Write-AppLog "No active physical network adapter detected." "ERROR"; return }
+        Update-ActiveDnsAdapterLabel
+        if ($adapters.Count -eq 0) {
+            Write-AppLog "No active physical network adapter detected." "ERROR"
+            [System.Windows.MessageBox]::Show("No active physical network adapter detected.", "DNS Reset", "OK", "Warning") | Out-Null
+            return
+        }
+        $ok = @(); $failed = @()
         foreach ($a in $adapters) {
             try {
                 Set-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex -ResetServerAddresses -ErrorAction Stop
+                $ok += $a.Name
                 Write-AppLog "DNS on '$($a.Name)' reset to automatic (DHCP)." "SUCCESS"
             } catch {
+                $failed += "$($a.Name): $($_.Exception.Message)"
                 Write-AppLog "DNS reset failed on '$($a.Name)': $($_.Exception.Message)" "ERROR"
             }
         }
         try { Clear-DnsClientCache -ErrorAction Stop } catch { Write-AppLog "Could not flush the DNS cache: $($_.Exception.Message)" "WARN" }
+        $summary = if ($failed.Count -eq 0) { "DNS reset to automatic (DHCP) on: $($ok -join ', ')" } else { "Reset: $($ok -join ', ')`nFailed: $($failed.Count) adapter(s) - see the log." }
+        [System.Windows.MessageBox]::Show($summary, "DNS Reset", "OK", $(if ($failed.Count -eq 0) { "Information" } else { "Warning" })) | Out-Null
     })
 }
 
 if ($btnPingDns) {
     $btnPingDns.Add_Click({
-        # Measures real DNS lookups against each resolver (ping only measured ICMP round-trip) and
-        # runs in a separate process so slow or blocked resolvers cannot freeze the window.
+        $btnPingDns.IsEnabled = $false
         Write-AppLog "Starting DNS lookup benchmark in the background..." "ACTION"
-        Start-PSStreamingCommand @'
+        Start-PSStreamingCommand -PSScript @'
+# Pre-load DnsClient and run a throwaway warm-up so the first resolver does not pay module autoload latency.
+Import-Module DnsClient -ErrorAction SilentlyContinue
 $targets = [ordered]@{ 'Cloudflare' = '1.1.1.1'; 'Google' = '8.8.8.8'; 'Quad9' = '9.9.9.9'; 'AdGuard' = '94.140.14.14' }
 $names = @('example.com', 'microsoft.com', 'wikipedia.org', 'github.com')
-$rows = foreach ($k in $targets.Keys) {
-    $ip = $targets[$k]; $times = @()
-    foreach ($n in $names) {
+try { $null = Resolve-DnsName -Name 'example.com' -Server '1.1.1.1' -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop } catch { Write-Verbose "Warm-up lookup skipped." }
+
+# Interleave queries across resolvers to reduce burst/cache bias.
+$samples = @{}
+foreach ($k in $targets.Keys) { $samples[$k] = [System.Collections.ArrayList]::new() }
+
+foreach ($n in $names) {
+    foreach ($k in $targets.Keys) {
+        $ip = $targets[$k]
         try {
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $null = Resolve-DnsName -Name $n -Server $ip -Type A -DnsOnly -NoHostsFile -QuickTimeout -ErrorAction Stop
-            $sw.Stop(); $times += $sw.Elapsed.TotalMilliseconds
+            $sw.Stop()
+            [void]$samples[$k].Add($sw.Elapsed.TotalMilliseconds)
         } catch { Write-Verbose "Lookup of $n via $ip failed: $($_.Exception.Message)" }
     }
+}
+
+$rows = foreach ($k in $targets.Keys) {
+    $ip = $targets[$k]
+    $times = @($samples[$k] | Sort-Object)
     if ($times.Count -gt 0) {
-        $avg = [math]::Round(($times | Measure-Object -Average).Average, 1)
-        Write-Host ("{0,-11} {1,-15} {2,7} ms  ({3}/{4} lookups ok)" -f $k, $ip, $avg, $times.Count, $names.Count)
-        [pscustomobject]@{ Name = $k; Avg = $avg }
+        $mid = [int][math]::Floor($times.Count / 2)
+        $median = if (($times.Count % 2) -eq 1) { $times[$mid] } else { ($times[$mid - 1] + $times[$mid]) / 2.0 }
+        $medRounded = [math]::Round($median, 1)
+        Write-Host ("{0,-11} {1,-15} {2,7} ms median  ({3}/{4} lookups ok)" -f $k, $ip, $medRounded, $times.Count, $names.Count)
+        [pscustomobject]@{ Name = $k; Median = $medRounded; Ok = $times.Count }
     } else {
         Write-Host ("{0,-11} {1,-15}  no response" -f $k, $ip)
     }
 }
-$best = $rows | Sort-Object Avg | Select-Object -First 1
-if ($best) { Write-Output "Fastest resolver from this network: $($best.Name)" }
-'@
+
+# Prefer resolvers with the highest success count first, then lowest median latency.
+$best = $rows | Sort-Object @{ Expression = 'Ok'; Descending = $true }, @{ Expression = 'Median'; Ascending = $true } | Select-Object -First 1
+if ($best) { Write-Output "Fastest reliable resolver from this network: $($best.Name) ($($best.Median) ms median, $($best.Ok)/$($names.Count) ok)" }
+'@ -OnComplete {
+            if ($btnPingDns) { $btnPingDns.IsEnabled = $true }
+        }
     })
 }
-
 # =============================================================================
 # 13D. STARTUP PROGRAMS OPTIMIZER
 # =============================================================================
@@ -4070,22 +4555,31 @@ if ($btnAddCustomApp) {
 # =============================================================================
 if ($btnPauseUpdates) {
     $btnPauseUpdates.Add_Click({
-        $res = [System.Windows.MessageBox]::Show("Do you want to pause Windows Updates for 35 days?`n(Registry: PauseQualityUpdates & PauseFeatureUpdates)", "Pause Updates", "YesNo", "Question")
+        $res = [System.Windows.MessageBox]::Show("Do you want to pause Windows Updates for 35 days?`n(Registry: PauseQualityUpdates, PauseFeatureUpdates & FlightSettingsMaxPauseDays)", "Pause Updates", "YesNo", "Question")
         if ($res -eq [System.Windows.MessageBoxResult]::Yes) {
-            $now = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            $end = (Get-Date).AddDays(35).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            $inv = [System.Globalization.CultureInfo]::InvariantCulture
+            $utcNow = [DateTime]::UtcNow
+            $now = $utcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", $inv)
+            $end = $utcNow.AddDays(35).ToString("yyyy-MM-ddTHH:mm:ssZ", $inv)
             $wuPath = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings"
             try {
-                if (-not (Test-Path $wuPath)) { New-Item -Path $wuPath -Force -ErrorAction Stop | Out-Null }
-                foreach ($pair in @(@("PauseFeatureUpdatesStartTime", $now), @("PauseFeatureUpdatesEndTime", $end),
-                                    @("PauseQualityUpdatesStartTime", $now), @("PauseQualityUpdatesEndTime", $end),
-                                    @("PauseUpdatesExpiryTime", $end))) {
+                if (-not (Test-Path -LiteralPath $wuPath)) { New-Item -Path $wuPath -Force -ErrorAction Stop | Out-Null }
+                New-ItemProperty -Path $wuPath -Name "FlightSettingsMaxPauseDays" -Value 35 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
+                foreach ($pair in @(
+                    @("PauseUpdatesStartTime", $now),
+                    @("PauseUpdatesExpiryTime", $end),
+                    @("PauseFeatureUpdatesStartTime", $now),
+                    @("PauseFeatureUpdatesEndTime", $end),
+                    @("PauseQualityUpdatesStartTime", $now),
+                    @("PauseQualityUpdatesEndTime", $end)
+                )) {
                     New-ItemProperty -Path $wuPath -Name $pair[0] -Value $pair[1] -PropertyType String -Force -ErrorAction Stop | Out-Null
                 }
                 Write-AppLog "Windows Updates paused for 35 days until: $end" "SUCCESS"
                 [System.Windows.MessageBox]::Show("Windows Updates paused until:`n$end", "Updates Paused", "OK", "Information")
             } catch {
                 Write-AppLog "Could not pause Windows Updates: $($_.Exception.Message)" "ERROR"
+                [System.Windows.MessageBox]::Show("Could not pause Windows Updates:`n$($_.Exception.Message)", "Error", "OK", "Error")
             }
         }
     })
@@ -4094,15 +4588,32 @@ if ($btnPauseUpdates) {
 if ($btnResumeUpdates) {
     $btnResumeUpdates.Add_Click({
         $wuPath = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings"
-        $props = @("PauseFeatureUpdatesStartTime", "PauseFeatureUpdatesEndTime", "PauseQualityUpdatesStartTime", "PauseQualityUpdatesEndTime", "PauseUpdatesExpiryTime")
-        foreach ($p in $props) {
-            Remove-ItemProperty -Path $wuPath -Name $p -Force -EA SilentlyContinue
+        $props = @(
+            "FlightSettingsMaxPauseDays",
+            "PauseUpdatesStartTime",
+            "PauseUpdatesExpiryTime",
+            "PauseFeatureUpdatesStartTime",
+            "PauseFeatureUpdatesEndTime",
+            "PauseQualityUpdatesStartTime",
+            "PauseQualityUpdatesEndTime"
+        )
+        try {
+            if (Test-Path -LiteralPath $wuPath) {
+                $existing = (Get-Item -LiteralPath $wuPath -ErrorAction Stop).GetValueNames()
+                foreach ($p in $props) {
+                    if ($existing -contains $p) {
+                        Remove-ItemProperty -LiteralPath $wuPath -Name $p -Force -ErrorAction Stop
+                    }
+                }
+            }
+            Write-AppLog "Windows Updates resumed. Standard automatic checks active." "SUCCESS"
+            [System.Windows.MessageBox]::Show("Windows Updates resumed to normal automatic checks.", "Updates Resumed", "OK", "Information")
+        } catch {
+            Write-AppLog "Could not resume Windows Updates: $($_.Exception.Message)" "ERROR"
+            [System.Windows.MessageBox]::Show("Could not resume Windows Updates:`n$($_.Exception.Message)", "Error", "OK", "Error")
         }
-        Write-AppLog "Windows Updates resumed. Standard automatic checks active." "SUCCESS"
-        [System.Windows.MessageBox]::Show("Windows Updates resumed to normal automatic checks.", "Updates Resumed", "OK", "Information")
     })
 }
-
 # 14. LIVE HARDWARE TELEMETRY & CONSOLE DRAWER
 # =============================================================================
 
@@ -4116,7 +4627,7 @@ if ($btnToggleLog -and $logPanelGrid) {
             $btnToggleLog.Content = "▲ Expand"
             $script:logExpanded = $false
         } else {
-            $logPanelGrid.Height = 130
+            $logPanelGrid.Height = 160
             $logBox.Visibility = "Visible"
             $btnToggleLog.Content = "▼ Collapse"
             $script:logExpanded = $true
@@ -4138,51 +4649,64 @@ if ($btnCopyLog -and $logBox) {
 if ($btnClearLog -and $logBox) {
     $btnClearLog.Add_Click({
         $logBox.Clear()
-        if ($lblLogCount) { $lblLogCount.Text = "CLEARED" }
+        $script:LogLineCount = 0
+        $script:LogErrorCount = 0
+        if ($lblLogCount) {
+            $lblLogCount.Text = "CLEARED"
+            $lblLogCount.Foreground = Get-VdBrush "#58A6FF"
+        }
     })
 }
 
 # B. Live Hardware Telemetry Engine
 try {
-    $prodName = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "ProductName" -ErrorAction SilentlyContinue).ProductName
-    $dispVer  = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "DisplayVersion" -ErrorAction SilentlyContinue).DisplayVersion
+    $cv = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
+    $prodName = if ($cv) { $cv.ProductName } else { $null }
+    $dispVer  = if ($cv) { $cv.DisplayVersion } else { $null }
+    $buildNum = if ($cv -and $cv.CurrentBuildNumber) { [int]$cv.CurrentBuildNumber } else { 0 }
+    # Windows 11 keeps ProductName as "Windows 10 ..." for app-compat; correct it from build number
+    if ($prodName -and $buildNum -ge 22000) { $prodName = $prodName -replace 'Windows 10', 'Windows 11' }
     if ($lblOsInfo) {
-        $lblOsInfo.Text = if ($prodName) { "$prodName ($dispVer)" } else { "Windows 10/11" }
+        $verPart = if (-not [string]::IsNullOrWhiteSpace($dispVer)) { " ($dispVer)" } else { "" }
+        $lblOsInfo.Text = if ($prodName) { "$prodName$verPart" } else { "Windows 10/11" }
     }
 } catch {
     if ($lblOsInfo) { $lblOsInfo.Text = "Windows 10/11" }
 }
 
+$script:SystemDriveLetter = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd(':') } else { "C" }
 $script:telemetryTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:telemetryTimer.Interval = [TimeSpan]::FromSeconds(3.5)
 $script:telemetryTimer.Add_Tick({
     try {
-        # 1. Native Win32 RAM Telemetry (0.01ms execution, zero RPC/WMI overhead)
-        $mem = [NativeSysInfo]::GetMemory()
-        if ($mem) {
-            $totalGB = [math]::Round($mem.ullTotalPhys / 1GB, 1)
-            $availGB = [math]::Round($mem.ullAvailPhys / 1GB, 1)
-            $usedGB  = [math]::Round($totalGB - $availGB, 1)
-            $ramPct  = [int]$mem.dwMemoryLoad
-            if ($lblRamPct) { $lblRamPct.Text = "${usedGB}/${totalGB} GB (${ramPct}%)" }
-            if ($pbRam) { $pbRam.Value = $ramPct }
+        if ('NativeSysInfo' -as [type]) {
+            # 1. Native Win32 RAM Telemetry (0.01ms execution, zero RPC/WMI overhead)
+            $mem = [NativeSysInfo]::GetMemory()
+            if ($mem -and $mem.ullTotalPhys -gt 0) {
+                $totalGB = [math]::Round($mem.ullTotalPhys / 1GB, 1)
+                $availGB = [math]::Round($mem.ullAvailPhys / 1GB, 1)
+                $usedGB  = [math]::Round($totalGB - $availGB, 1)
+                $ramPct  = [int]$mem.dwMemoryLoad
+                if ($lblRamPct) { $lblRamPct.Text = "${usedGB}/${totalGB} GB (${ramPct}%)" }
+                if ($pbRam) { $pbRam.Value = $ramPct }
+            }
+
+            # 3. Native Win32 CPU Load Telemetry (0.01ms GetSystemTimes, zero thread stalls)
+            $load = [NativeSysInfo]::GetCpuLoad()
+            if ($lblCpuPct) { $lblCpuPct.Text = "${load} %" }
+            if ($pbCpu) { $pbCpu.Value = $load }
         }
 
-        # 2. Targeted C: Drive Telemetry (Direct query without enumerating removable/network drives)
-        $cDrive = New-Object System.IO.DriveInfo("C")
-        if ($cDrive.IsReady) {
-            $dFreeGB  = [math]::Round($cDrive.AvailableFreeSpace / 1GB, 1)
-            $dTotalGB = [math]::Round($cDrive.TotalSize / 1GB, 1)
+        # 2. Targeted System Drive Telemetry (Direct query without enumerating removable/network drives)
+        $sysDrive = New-Object System.IO.DriveInfo($script:SystemDriveLetter)
+        if ($sysDrive.IsReady -and $sysDrive.TotalSize -gt 0) {
+            $dFreeGB  = [math]::Round($sysDrive.AvailableFreeSpace / 1GB, 1)
+            $dTotalGB = [math]::Round($sysDrive.TotalSize / 1GB, 1)
             $dUsedGB  = [math]::Round($dTotalGB - $dFreeGB, 1)
             $dPct     = [math]::Min(100, [math]::Max(0, [int](($dUsedGB / $dTotalGB) * 100)))
             if ($lblDiskPct) { $lblDiskPct.Text = "${dFreeGB} GB free" }
             if ($pbDisk) { $pbDisk.Value = $dPct }
         }
-
-        # 3. Native Win32 CPU Load Telemetry (0.01ms GetSystemTimes, zero thread stalls)
-        $load = [NativeSysInfo]::GetCpuLoad()
-        if ($lblCpuPct) { $lblCpuPct.Text = "${load} %" }
-        if ($pbCpu) { $pbCpu.Value = $load }
     } catch { Write-Verbose "Telemetry tick skipped: $($_.Exception.Message)" }   # runs every 3.5 s: never log
 })
 $script:telemetryTimer.Start()
@@ -4190,10 +4714,17 @@ $script:telemetryTimer.Start()
 # Initial logs
 Write-AppLog "VDOWNS PRIME v$($script:VdownsVersion) (Fluent UI Edition) initialized." "INFO"
 Write-AppLog "Hardware-accelerated WPF subsystem online." "SUCCESS"
+if ($script:NativeSysInfoError) {
+    Write-AppLog "Native CPU/RAM telemetry unavailable: $($script:NativeSysInfoError)" "WARN"
+}
 try {
-    $wv = (Invoke-VdNative 'winget.exe' @('--version') 'UTF8').Output.Trim()
-    Write-AppLog "Winget detected: $wv" "INFO"
-} catch { Write-AppLog "Winget not found! App Center may not work." "ERROR" }
+    $wr = Invoke-VdNative 'winget.exe' @('--version') 'UTF8' 5000
+    if ($wr.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($wr.Output)) {
+        Write-AppLog "Winget detected: $($wr.Output.Trim())" "INFO"
+    } else {
+        Write-AppLog "Winget did not report a version (exit code $($wr.ExitCode)). App Center installs may fail." "WARN"
+    }
+} catch { Write-AppLog "Winget not found! App Center installs require App Installer (winget)." "WARN" }
 Update-HealthScoreUI
 
 # Elevated with a different (admin) account? Then every HKCU tweak, backup and startup change
@@ -4211,8 +4742,25 @@ Write-AppLog "System Architect is ready. Select a category from the sidebar to b
 # 15. SHOW WINDOW
 # =============================================================================
 if ($window) {
+    $window.Add_Closing({
+        param($s, $e)
+        $null = $s
+        if (-not $script:SmokeTest -and $script:ActiveTasks.Count -gt 0) {
+            $res = [System.Windows.MessageBox]::Show(
+                "$($script:ActiveTasks.Count) background task(s) are still running.`nClosing now will stop tracking them. Exit anyway?",
+                "Tasks Running", "YesNo", "Warning")
+            if ($res -ne [System.Windows.MessageBoxResult]::Yes) {
+                $e.Cancel = $true
+            }
+        }
+    })
     $window.Add_Closed({
         if ($script:telemetryTimer) { $script:telemetryTimer.Stop() }
+        foreach ($st in @($script:ActiveTasks)) {
+            try { if ($st.Timer) { $st.Timer.Stop() } } catch { Write-Verbose "Timer stop skipped." }
+            try { if ($st.PS) { $st.PS.BeginStop($null, $null) } } catch { Write-Verbose "PS stop skipped." }
+        }
+        $script:ActiveTasks.Clear()
     })
 }
 if ($script:SmokeTest) {
@@ -4239,5 +4787,4 @@ $window.ShowDialog() | Out-Null
         "VDOWNS PRIME Error", "OK", "Error")
     Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "Line: $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor Yellow
-    # Read-Host removed for noConsole GUI
 }

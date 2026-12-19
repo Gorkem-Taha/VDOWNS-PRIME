@@ -1,4 +1,4 @@
-# 14. LIVE HARDWARE TELEMETRY & CONSOLE DRAWER
+﻿# 14. LIVE HARDWARE TELEMETRY & CONSOLE DRAWER
 # =============================================================================
 
 # A. Collapsible Log Drawer & Copy Handler
@@ -11,7 +11,7 @@ if ($btnToggleLog -and $logPanelGrid) {
             $btnToggleLog.Content = "▲ Expand"
             $script:logExpanded = $false
         } else {
-            $logPanelGrid.Height = 130
+            $logPanelGrid.Height = 160
             $logBox.Visibility = "Visible"
             $btnToggleLog.Content = "▼ Collapse"
             $script:logExpanded = $true
@@ -33,51 +33,64 @@ if ($btnCopyLog -and $logBox) {
 if ($btnClearLog -and $logBox) {
     $btnClearLog.Add_Click({
         $logBox.Clear()
-        if ($lblLogCount) { $lblLogCount.Text = "CLEARED" }
+        $script:LogLineCount = 0
+        $script:LogErrorCount = 0
+        if ($lblLogCount) {
+            $lblLogCount.Text = "CLEARED"
+            $lblLogCount.Foreground = Get-VdBrush "#58A6FF"
+        }
     })
 }
 
 # B. Live Hardware Telemetry Engine
 try {
-    $prodName = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "ProductName" -ErrorAction SilentlyContinue).ProductName
-    $dispVer  = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -Name "DisplayVersion" -ErrorAction SilentlyContinue).DisplayVersion
+    $cv = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion" -ErrorAction SilentlyContinue
+    $prodName = if ($cv) { $cv.ProductName } else { $null }
+    $dispVer  = if ($cv) { $cv.DisplayVersion } else { $null }
+    $buildNum = if ($cv -and $cv.CurrentBuildNumber) { [int]$cv.CurrentBuildNumber } else { 0 }
+    # Windows 11 keeps ProductName as "Windows 10 ..." for app-compat; correct it from build number
+    if ($prodName -and $buildNum -ge 22000) { $prodName = $prodName -replace 'Windows 10', 'Windows 11' }
     if ($lblOsInfo) {
-        $lblOsInfo.Text = if ($prodName) { "$prodName ($dispVer)" } else { "Windows 10/11" }
+        $verPart = if (-not [string]::IsNullOrWhiteSpace($dispVer)) { " ($dispVer)" } else { "" }
+        $lblOsInfo.Text = if ($prodName) { "$prodName$verPart" } else { "Windows 10/11" }
     }
 } catch {
     if ($lblOsInfo) { $lblOsInfo.Text = "Windows 10/11" }
 }
 
+$script:SystemDriveLetter = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd(':') } else { "C" }
 $script:telemetryTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:telemetryTimer.Interval = [TimeSpan]::FromSeconds(3.5)
 $script:telemetryTimer.Add_Tick({
     try {
-        # 1. Native Win32 RAM Telemetry (0.01ms execution, zero RPC/WMI overhead)
-        $mem = [NativeSysInfo]::GetMemory()
-        if ($mem) {
-            $totalGB = [math]::Round($mem.ullTotalPhys / 1GB, 1)
-            $availGB = [math]::Round($mem.ullAvailPhys / 1GB, 1)
-            $usedGB  = [math]::Round($totalGB - $availGB, 1)
-            $ramPct  = [int]$mem.dwMemoryLoad
-            if ($lblRamPct) { $lblRamPct.Text = "${usedGB}/${totalGB} GB (${ramPct}%)" }
-            if ($pbRam) { $pbRam.Value = $ramPct }
+        if ('NativeSysInfo' -as [type]) {
+            # 1. Native Win32 RAM Telemetry (0.01ms execution, zero RPC/WMI overhead)
+            $mem = [NativeSysInfo]::GetMemory()
+            if ($mem -and $mem.ullTotalPhys -gt 0) {
+                $totalGB = [math]::Round($mem.ullTotalPhys / 1GB, 1)
+                $availGB = [math]::Round($mem.ullAvailPhys / 1GB, 1)
+                $usedGB  = [math]::Round($totalGB - $availGB, 1)
+                $ramPct  = [int]$mem.dwMemoryLoad
+                if ($lblRamPct) { $lblRamPct.Text = "${usedGB}/${totalGB} GB (${ramPct}%)" }
+                if ($pbRam) { $pbRam.Value = $ramPct }
+            }
+
+            # 3. Native Win32 CPU Load Telemetry (0.01ms GetSystemTimes, zero thread stalls)
+            $load = [NativeSysInfo]::GetCpuLoad()
+            if ($lblCpuPct) { $lblCpuPct.Text = "${load} %" }
+            if ($pbCpu) { $pbCpu.Value = $load }
         }
 
-        # 2. Targeted C: Drive Telemetry (Direct query without enumerating removable/network drives)
-        $cDrive = New-Object System.IO.DriveInfo("C")
-        if ($cDrive.IsReady) {
-            $dFreeGB  = [math]::Round($cDrive.AvailableFreeSpace / 1GB, 1)
-            $dTotalGB = [math]::Round($cDrive.TotalSize / 1GB, 1)
+        # 2. Targeted System Drive Telemetry (Direct query without enumerating removable/network drives)
+        $sysDrive = New-Object System.IO.DriveInfo($script:SystemDriveLetter)
+        if ($sysDrive.IsReady -and $sysDrive.TotalSize -gt 0) {
+            $dFreeGB  = [math]::Round($sysDrive.AvailableFreeSpace / 1GB, 1)
+            $dTotalGB = [math]::Round($sysDrive.TotalSize / 1GB, 1)
             $dUsedGB  = [math]::Round($dTotalGB - $dFreeGB, 1)
             $dPct     = [math]::Min(100, [math]::Max(0, [int](($dUsedGB / $dTotalGB) * 100)))
             if ($lblDiskPct) { $lblDiskPct.Text = "${dFreeGB} GB free" }
             if ($pbDisk) { $pbDisk.Value = $dPct }
         }
-
-        # 3. Native Win32 CPU Load Telemetry (0.01ms GetSystemTimes, zero thread stalls)
-        $load = [NativeSysInfo]::GetCpuLoad()
-        if ($lblCpuPct) { $lblCpuPct.Text = "${load} %" }
-        if ($pbCpu) { $pbCpu.Value = $load }
     } catch { Write-Verbose "Telemetry tick skipped: $($_.Exception.Message)" }   # runs every 3.5 s: never log
 })
 $script:telemetryTimer.Start()
@@ -85,10 +98,17 @@ $script:telemetryTimer.Start()
 # Initial logs
 Write-AppLog "VDOWNS PRIME v$($script:VdownsVersion) (Fluent UI Edition) initialized." "INFO"
 Write-AppLog "Hardware-accelerated WPF subsystem online." "SUCCESS"
+if ($script:NativeSysInfoError) {
+    Write-AppLog "Native CPU/RAM telemetry unavailable: $($script:NativeSysInfoError)" "WARN"
+}
 try {
-    $wv = (Invoke-VdNative 'winget.exe' @('--version') 'UTF8').Output.Trim()
-    Write-AppLog "Winget detected: $wv" "INFO"
-} catch { Write-AppLog "Winget not found! App Center may not work." "ERROR" }
+    $wr = Invoke-VdNative 'winget.exe' @('--version') 'UTF8' 5000
+    if ($wr.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($wr.Output)) {
+        Write-AppLog "Winget detected: $($wr.Output.Trim())" "INFO"
+    } else {
+        Write-AppLog "Winget did not report a version (exit code $($wr.ExitCode)). App Center installs may fail." "WARN"
+    }
+} catch { Write-AppLog "Winget not found! App Center installs require App Installer (winget)." "WARN" }
 Update-HealthScoreUI
 
 # Elevated with a different (admin) account? Then every HKCU tweak, backup and startup change
@@ -106,8 +126,25 @@ Write-AppLog "System Architect is ready. Select a category from the sidebar to b
 # 15. SHOW WINDOW
 # =============================================================================
 if ($window) {
+    $window.Add_Closing({
+        param($s, $e)
+        $null = $s
+        if (-not $script:SmokeTest -and $script:ActiveTasks.Count -gt 0) {
+            $res = [System.Windows.MessageBox]::Show(
+                "$($script:ActiveTasks.Count) background task(s) are still running.`nClosing now will stop tracking them. Exit anyway?",
+                "Tasks Running", "YesNo", "Warning")
+            if ($res -ne [System.Windows.MessageBoxResult]::Yes) {
+                $e.Cancel = $true
+            }
+        }
+    })
     $window.Add_Closed({
         if ($script:telemetryTimer) { $script:telemetryTimer.Stop() }
+        foreach ($st in @($script:ActiveTasks)) {
+            try { if ($st.Timer) { $st.Timer.Stop() } } catch { Write-Verbose "Timer stop skipped." }
+            try { if ($st.PS) { $st.PS.BeginStop($null, $null) } } catch { Write-Verbose "PS stop skipped." }
+        }
+        $script:ActiveTasks.Clear()
     })
 }
 if ($script:SmokeTest) {
@@ -134,5 +171,4 @@ $window.ShowDialog() | Out-Null
         "VDOWNS PRIME Error", "OK", "Error")
     Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "Line: $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor Yellow
-    # Read-Host removed for noConsole GUI
 }

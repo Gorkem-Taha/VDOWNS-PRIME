@@ -38,12 +38,11 @@ function Get-VdBrush([string]$Hex) {
     }
     $script:BrushCache[$Hex]
 }
-$accentBrush  = $converter.ConvertFrom("#58A6FF")
-$successBrush = $converter.ConvertFrom("#3FB950")
-$dangerBrush  = $converter.ConvertFrom("#F85149")
-$textBrush    = $converter.ConvertFrom("#E6EDF3")
-$textDimBrush = $converter.ConvertFrom("#8B949E")
-$surfaceBrush = $converter.ConvertFrom("#161B22")
-$borderBrush  = $converter.ConvertFrom("#30363D")
-$hoverBrush   = $converter.ConvertFrom("#1F2937")
-
+$accentBrush  = Get-VdBrush "#58A6FF"
+$successBrush = Get-VdBrush "#3FB950"
+$dangerBrush  = Get-VdBrush "#F85149"
+$textBrush    = Get-VdBrush "#E6EDF3"
+$textDimBrush = Get-VdBrush "#8B949E"
+$surfaceBrush = Get-VdBrush "#161B22"
+$borderBrush  = Get-VdBrush "#30363D"
+$hoverBrush   = Get-VdBrush "#1F2937"

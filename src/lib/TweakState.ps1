@@ -2,8 +2,9 @@ $VdStateRoot = 'HKCU:\Software\VDOWNS\TweakState'
 $VdUltimatePlanGuid = 'c4e0702f-b217-4220-b268-5cbd645bac82'
 
 function Get-VdRegSnapshot([string]$Path, [string]$Name) {
-    $snap = @{ Path = $Path; Name = $Name; Exists = $false }
-    if (Test-Path -LiteralPath $Path) {
+    $keyExisted = [bool](Test-Path -LiteralPath $Path)
+    $snap = @{ Path = $Path; Name = $Name; Exists = $false; KeyExisted = $keyExisted }
+    if ($keyExisted) {
         $key = Get-Item -LiteralPath $Path
         if ($key.GetValueNames() -contains $Name) {
             $snap.Exists = $true
@@ -24,7 +25,19 @@ function Restore-VdRegSnapshot($Snap) {
         elseif ($Snap.Kind -eq 'MultiString') { $v = [string[]]@($v) }
         New-ItemProperty -LiteralPath $Snap.Path -Name $Snap.Name -Value $v -PropertyType $Snap.Kind -Force -ErrorAction Stop | Out-Null
     } elseif (Test-Path -LiteralPath $Snap.Path) {
-        Remove-ItemProperty -LiteralPath $Snap.Path -Name $Snap.Name -Force -ErrorAction SilentlyContinue
+        $key = Get-Item -LiteralPath $Snap.Path -ErrorAction SilentlyContinue
+        if ($key -and ($key.GetValueNames() -contains $Snap.Name)) {
+            Remove-ItemProperty -LiteralPath $Snap.Path -Name $Snap.Name -Force -ErrorAction Stop
+        }
+        $keyWasAbsent = ($Snap.PSObject.Properties['KeyExisted'] -and -not $Snap.KeyExisted) -or ($Snap -is [hashtable] -and $Snap.ContainsKey('KeyExisted') -and -not $Snap.KeyExisted)
+        if ($keyWasAbsent) {
+            $after = Get-Item -LiteralPath $Snap.Path -ErrorAction SilentlyContinue
+            $hasVals = $after -and ($after.GetValueNames().Count -gt 0)
+            $hasSubs = $after -and ($after.PSObject.Properties['SubKeyCount'] -and $after.SubKeyCount -gt 0)
+            if ($after -and -not $hasVals -and -not $hasSubs) {
+                Remove-Item -LiteralPath $Snap.Path -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
 }
 
@@ -42,12 +55,19 @@ function Save-VdTweakState([string]$TweakName, $Spec) {
             @{ Type = 'Svc'; Name = $e.Svc; WasRunning = [bool]($svc -and $svc.Status -eq 'Running')
                Start = (Get-VdRegSnapshot $svcKey 'Start'); Delayed = (Get-VdRegSnapshot $svcKey 'DelayedAutostart') }
         } elseif ($e.Key) {
-            @{ Type = 'Key'; Path = $e.Key; Existed = [bool](Test-Path -LiteralPath $e.Key) }
+            $subPath = Join-Path $e.Key 'InprocServer32'
+            @{ Type = 'Key'; Path = $e.Key; Existed = [bool](Test-Path -LiteralPath $e.Key); SubExisted = [bool](Test-Path -LiteralPath $subPath) }
         } elseif ($e.Hibernate) {
-            $h = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power' -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled
-            @{ Type = 'Hibernate'; Enabled = ($h -eq 1) }
+            $pKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Power'
+            $h = (Get-ItemProperty -Path $pKey -Name HibernateEnabled -ErrorAction SilentlyContinue).HibernateEnabled
+            if ($null -eq $h) {
+                $h = (Get-ItemProperty -Path $pKey -Name HibernateEnabledDefault -ErrorAction SilentlyContinue).HibernateEnabledDefault
+            }
+            $hType = (Get-ItemProperty -Path $pKey -Name HiberFileType -ErrorAction SilentlyContinue).HiberFileType
+            @{ Type = 'Hibernate'; Enabled = ($h -eq 1); HiberFileType = $hType }
         } elseif ($e.PowerPlan) {
             $m = [regex]::Match((powercfg /getactivescheme | Out-String), '[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}')
+            if (-not $m.Success) { throw "Could not determine the active power plan GUID." }
             @{ Type = 'PowerPlan'; ActiveGuid = $m.Value }
         }
     }
@@ -59,19 +79,52 @@ function Restore-VdTweakState([string]$TweakName) {
     if (-not (Test-Path $VdStateRoot)) { return $false }
     $json = (Get-Item -Path $VdStateRoot).GetValue($TweakName)
     if (-not $json) { return $false }
-    foreach ($it in ($json | ConvertFrom-Json)) {
+    try {
+        $parsed = @($json | ConvertFrom-Json)
+    } catch {
+        # Corrupted snapshot would otherwise lock Revert permanently; clear it and allow fallback Undo
+        Remove-ItemProperty -Path $VdStateRoot -Name $TweakName -Force -ErrorAction SilentlyContinue
+        return $false
+    }
+    foreach ($it in $parsed) {
         switch ($it.Type) {
             'Reg' { Restore-VdRegSnapshot $it.Snap }
             'Svc' {
-                Restore-VdRegSnapshot $it.Start
+                # Update Windows SCM directly via Set-Service so Start-Service does not fail with Error 1058
+                $startVal = if ($it.Start -and $it.Start.Exists) { [int]$it.Start.Value } else { $null }
+                $startupMap = @{ 2 = 'Automatic'; 3 = 'Manual'; 4 = 'Disabled' }
+                if ($null -ne $startVal -and $startupMap.ContainsKey($startVal)) {
+                    Set-Service -Name $it.Name -StartupType $startupMap[$startVal] -ErrorAction Stop
+                } else {
+                    Restore-VdRegSnapshot $it.Start
+                }
                 Restore-VdRegSnapshot $it.Delayed
-                if ($it.WasRunning) { Start-Service -Name $it.Name -ErrorAction SilentlyContinue }
+                if ($it.WasRunning) { Start-Service -Name $it.Name -ErrorAction Stop }
             }
-            'Key' { if (-not $it.Existed -and (Test-Path -LiteralPath $it.Path)) { Remove-Item -LiteralPath $it.Path -Recurse -Force -ErrorAction Stop } }
-            'Hibernate' { if ($it.Enabled) { powercfg /hibernate on | Out-Null } else { powercfg /hibernate off | Out-Null } }
+            'Key' {
+                if (-not $it.Existed -and (Test-Path -LiteralPath $it.Path)) {
+                    Remove-Item -LiteralPath $it.Path -Recurse -Force -ErrorAction Stop
+                } elseif ($it.Existed -and $it.PSObject.Properties['SubExisted'] -and -not $it.SubExisted) {
+                    $subPath = Join-Path $it.Path 'InprocServer32'
+                    if (Test-Path -LiteralPath $subPath) { Remove-Item -LiteralPath $subPath -Recurse -Force -ErrorAction Stop }
+                }
+            }
+            'Hibernate' {
+                if ($it.Enabled) {
+                    powercfg /hibernate on | Out-Null
+                    if ($it.PSObject.Properties['HiberFileType'] -and $it.HiberFileType -eq 0) {
+                        powercfg /h /type reduced | Out-Null
+                    }
+                } else {
+                    powercfg /hibernate off | Out-Null
+                }
+            }
             'PowerPlan' {
                 if ($it.ActiveGuid) { powercfg /setactive $it.ActiveGuid | Out-Null }
-                if ($it.ActiveGuid -ne $VdUltimatePlanGuid) { powercfg /delete $VdUltimatePlanGuid 2>$null | Out-Null }
+                if ($it.ActiveGuid -ne $VdUltimatePlanGuid -and ((powercfg /list | Out-String) -match $VdUltimatePlanGuid)) {
+                    powercfg /delete $VdUltimatePlanGuid 2>$null | Out-Null
+                    $global:LASTEXITCODE = 0
+                }
             }
         }
     }

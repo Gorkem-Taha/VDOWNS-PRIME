@@ -1,4 +1,4 @@
-# =============================================================================
+﻿# =============================================================================
 # 13B. PC HEALTH SCORE & 1-CLICK PRIME OPTIMIZATION
 # =============================================================================
 function Get-SystemHealthScore {
@@ -26,7 +26,8 @@ function Get-SystemHealthScore {
     # 3. GameDVR
     try {
         $g = (Get-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name "GameDVR_Enabled" -EA SilentlyContinue).GameDVR_Enabled
-        if ($g -eq 1) {
+        $cap = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR" -Name "AppCaptureEnabled" -EA SilentlyContinue).AppCaptureEnabled
+        if ($g -eq 1 -or $cap -eq 1) {
             $score -= 10
             [void]$deductions.Add("Xbox GameDVR background recorder active (-10)")
         }
@@ -44,10 +45,11 @@ function Get-SystemHealthScore {
     # 5. Restore Point Check (Instant Registry Lookup)
     try {
         $rpReg = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
+        $rpDisabled = (Get-ItemProperty -Path $rpReg -Name "RPSessionInterval" -ErrorAction SilentlyContinue).RPSessionInterval
         $lastSeq = (Get-ItemProperty -Path $rpReg -Name "LastSequenceNumber" -ErrorAction SilentlyContinue).LastSequenceNumber
-        if ($null -eq $lastSeq -or $lastSeq -le 0) {
+        if ($rpDisabled -eq 0 -or $null -eq $lastSeq -or $lastSeq -le 0) {
             $score -= 10
-            [void]$deductions.Add("No recent System Restore Point found (-10)")
+            [void]$deductions.Add("System Protection disabled or no restore point recorded (-10)")
         }
     } catch { Write-Verbose "Health check skipped: $($_.Exception.Message)" }
 
@@ -68,6 +70,11 @@ function Update-HealthScoreUI {
     $res = Get-SystemHealthScore
     if ($lblHealthScore) {
         $lblHealthScore.Text = "$($res.Score)/100"
+        $lblHealthScore.ToolTip = if ($res.Deductions.Count -gt 0) {
+            "Deductions:`n - " + ($res.Deductions -join "`n - ")
+        } else {
+            "All 6 baseline checks passed."
+        }
         if ($res.Score -ge 80) {
             $lblHealthScore.Foreground = (Get-VdBrush "#3FB950")
         } elseif ($res.Score -ge 50) {
@@ -87,18 +94,22 @@ if ($btnRefreshHealth) {
 
 if ($btnPrimeBoost) {
     $btnPrimeBoost.Add_Click({
-        $msg = "⚡ PRIME 1-CLICK SYSTEM OPTIMIZATION`n`nThis action will safely apply recommended system baselines:`n1. Create a System Restore Point ('VDOWNS_PrimeBoost')`n2. Disable Windows Telemetry & DiagTrack background data collection`n3. Disable Xbox Game DVR background recording`n4. Disable SysMain Superfetch SSD thrashing`n5. Enable file extensions and Dark Mode`n6. Purge temporary Windows cache`n`nDo you want to proceed?"
+        $msg = "⚡ PRIME 1-CLICK SYSTEM OPTIMIZATION`n`nThis action will safely apply recommended system baselines (with Revert snapshots):`n1. Create a System Restore Point ('VDOWNS_PrimeBoost')`n2. Disable Windows Telemetry & DiagTrack background data collection`n3. Disable Xbox Game DVR background recording`n4. Disable SysMain Superfetch`n5. Enable file extensions and Dark Mode`n6. Safely purge temporary Windows cache`n`nDo you want to proceed?"
         $res = [System.Windows.MessageBox]::Show($msg, "Confirm Prime Optimization", "YesNo", "Question")
         if ($res -ne [System.Windows.MessageBoxResult]::Yes) { return }
 
         Write-AppLog "Executing 1-Click Prime Optimization pipeline..." "ACTION"
         $btnPrimeBoost.IsEnabled = $false
+        if ($btnApplyTweaks) { $btnApplyTweaks.IsEnabled = $false }
+        if ($btnRevertTweaks) { $btnRevertTweaks.IsEnabled = $false }
 
         Start-VdTask 'Invoke-VdPrimeBoost' @{ SH = (New-VdTaskContext) } -OnComplete {
-            $btnPrimeBoost.IsEnabled = $true
+            if ($btnPrimeBoost) { $btnPrimeBoost.IsEnabled = $true }
+            if ($btnApplyTweaks) { $btnApplyTweaks.IsEnabled = $true }
+            if ($btnRevertTweaks) { $btnRevertTweaks.IsEnabled = $true }
+            Update-TweakSnapshotBadge
             Update-HealthScoreUI
             Write-AppLog "Health score refreshed after Prime Optimization." "INFO"
         }
     })
 }
-

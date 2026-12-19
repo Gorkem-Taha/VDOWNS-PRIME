@@ -11,7 +11,7 @@
 $ErrorActionPreference = "Continue"
 
 # Single source of truth for the version (build.ps1 reads this line for the exe metadata)
-$script:VdownsVersion = "3.4.0"
+$script:VdownsVersion = "3.5.0"
 
 # CI smoke test: VDOWNS_SMOKE_TEST=1 loads the whole UI, writes a report and closes itself
 # without any dialog (see .github/workflows/ci.yml). Inert in normal use.
@@ -27,19 +27,43 @@ if ([string]::IsNullOrEmpty($PSScriptRoot)) {
 } else {
     $ScriptPath = $PSScriptRoot
 }
-$ScriptPath = $ScriptPath.TrimEnd('\')
+# Preserve drive roots like C:\ so Join-Path does not produce drive-relative C:apps.json
+if ($ScriptPath -notmatch '^[A-Za-z]:\\$') {
+    $ScriptPath = $ScriptPath.TrimEnd('\')
+}
 
-if (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
-    if ([string]::IsNullOrEmpty($PSCommandPath)) {
-        try {
+$isElevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator")
+$needsSta = ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne [System.Threading.ApartmentState]::STA)
+
+if (-not $isElevated -or $needsSta) {
+    $verb = if (-not $isElevated) { 'RunAs' } else { $null }
+    try {
+        if ([string]::IsNullOrEmpty($PSCommandPath)) {
             $exePath = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-            Start-Process $exePath -Verb RunAs
-        } catch {
-            Write-Host "ERROR: Please run as Administrator." -ForegroundColor Red
-            # Read-Host removed for noConsole GUI
+            if ($exePath -match '(^|\\)(powershell|pwsh)\.exe$') {
+                throw "In-memory execution requires an elevated STA PowerShell session. Save VDOWNS_PRIME.ps1 and run it with -STA."
+            }
+            $sp = @{ FilePath = $exePath; WorkingDirectory = $ScriptPath }
+            if ($verb) { $sp.Verb = $verb }
+            Start-Process @sp
+        } else {
+            $hostExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+            $sp = @{
+                FilePath         = $hostExe
+                ArgumentList     = "-STA -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+                WorkingDirectory = $ScriptPath
+            }
+            if ($verb) { $sp.Verb = $verb }
+            Start-Process @sp
         }
-    } else {
-        Start-Process powershell.exe "-STA -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" -Verb RunAs
+    } catch {
+        $msg = "Administrator privileges (STA mode) are required to run VDOWNS PRIME.`n$($_.Exception.Message)"
+        try {
+            Add-Type -AssemblyName PresentationFramework -ErrorAction SilentlyContinue
+            [System.Windows.MessageBox]::Show($msg, "VDOWNS PRIME", "OK", "Warning") | Out-Null
+        } catch {
+            Write-Host "ERROR: $msg" -ForegroundColor Red
+        }
     }
     Exit
 }
@@ -53,7 +77,10 @@ Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
 
 # High-Performance Native Win32 Telemetry Subsystem (Zero-blocking, 0.05ms execution)
-Add-Type -TypeDefinition @'
+$script:NativeSysInfoError = $null
+if (-not ('NativeSysInfo' -as [type])) {
+    try {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 
@@ -83,13 +110,15 @@ public static class NativeSysInfo {
     private static long _prevIdle = 0;
     private static long _prevKernel = 0;
     private static long _prevUser = 0;
+    private static bool _hasBaseline = false;
 
     public static int GetCpuLoad() {
         long idle, kernel, user;
         if (!GetSystemTimes(out idle, out kernel, out user)) return 0;
-        if (_prevIdle == 0) {
+        if (!_hasBaseline) {
             _prevIdle = idle; _prevKernel = kernel; _prevUser = user;
-            return 3;
+            _hasBaseline = true;
+            return 0;
         }
         long usr = user - _prevUser;
         long ker = kernel - _prevKernel;
@@ -103,13 +132,16 @@ public static class NativeSysInfo {
 
     public static MEMORYSTATUSEX GetMemory() {
         MEMORYSTATUSEX mem = new MEMORYSTATUSEX();
-        GlobalMemoryStatusEx(mem);
+        if (!GlobalMemoryStatusEx(mem)) return null;
         return mem;
     }
 }
-'@ -ErrorAction SilentlyContinue
+'@ -ErrorAction Stop
+    } catch {
+        $script:NativeSysInfoError = $_.Exception.Message
+    }
+}
 
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 try {
-

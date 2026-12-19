@@ -1,4 +1,4 @@
-# =============================================================================
+﻿# =============================================================================
 # 5. DATA STORES AND HELPER FUNCTIONS
 # =============================================================================
 $script:DefaultAppsJson = @'
@@ -10,12 +10,46 @@ $script:TweakList    = [System.Collections.ArrayList]::new()
 $script:FeatureList  = [System.Collections.ArrayList]::new()
 $script:DebloatList  = [System.Collections.ArrayList]::new()
 $script:WingetList   = [System.Collections.ArrayList]::new()
+$script:ActiveTasks  = [System.Collections.ArrayList]::new()
+$script:LogLineCount = 0
+$script:LogErrorCount = 0
+$script:MaxLogChars  = 200000
+
+function Update-LogBadge {
+    if (-not $lblLogCount) { return }
+    if ($script:LogErrorCount -gt 0) {
+        $lblLogCount.Text = "$($script:LogLineCount) LINES | $($script:LogErrorCount) ERR"
+        $lblLogCount.Foreground = Get-VdBrush "#F85149"
+    } elseif ($script:LogLineCount -gt 0) {
+        $lblLogCount.Text = "$($script:LogLineCount) LINES"
+        $lblLogCount.Foreground = Get-VdBrush "#58A6FF"
+    } else {
+        $lblLogCount.Text = "READY"
+        $lblLogCount.Foreground = Get-VdBrush "#58A6FF"
+    }
+}
+
+function Expand-AppLogDrawer {
+    if ($logPanelGrid -and $logBox -and -not $script:logExpanded) {
+        $logPanelGrid.Height = 160
+        $logBox.Visibility = "Visible"
+        if ($btnToggleLog) { $btnToggleLog.Content = "▼ Collapse" }
+        $script:logExpanded = $true
+    }
+}
 
 function Write-AppLog {
     param([string]$Text, [string]$Type = "INFO")
+    if (-not $logBox) { return }
     $timestamp = Get-Date -Format 'HH:mm:ss'
     $logBox.AppendText("[$timestamp] [$Type] $Text`r`n")
+    if ($logBox.Text.Length -gt $script:MaxLogChars) {
+        $logBox.Text = $logBox.Text.Substring($logBox.Text.Length - [int]($script:MaxLogChars * 0.75))
+    }
     $logBox.ScrollToEnd()
+    $script:LogLineCount++
+    if ($Type -eq "ERROR") { $script:LogErrorCount++ }
+    Update-LogBadge
 }
 
 function Switch-AppTab {
@@ -43,7 +77,6 @@ function Show-Page {
     $pDeb  = Get-UIElement "pageDebloat"; if ($pDeb)  { $pDeb.Visibility  = "Collapsed" }
     $pUpd  = Get-UIElement "pageUpdates"; if ($pUpd)  { $pUpd.Visibility  = "Collapsed" }
     $pBak  = Get-UIElement "pageBackup";  if ($pBak)  { $pBak.Visibility  = "Collapsed" }
-    $pWin  = Get-UIElement "pageWinget";  if ($pWin)  { $pWin.Visibility  = "Collapsed" }
 
     $bInst = Get-UIElement "btnMenuInstall"; if ($bInst) { $bInst.Tag = $null }
     $bTwk  = Get-UIElement "btnMenuTweaks";  if ($bTwk)  { $bTwk.Tag  = $null }
@@ -51,7 +84,6 @@ function Show-Page {
     $bDeb  = Get-UIElement "btnMenuDebloat"; if ($bDeb)  { $bDeb.Tag  = $null }
     $bUpd  = Get-UIElement "btnMenuUpdates"; if ($bUpd)  { $bUpd.Tag  = $null }
     $bBak  = Get-UIElement "btnMenuBackup";  if ($bBak)  { $bBak.Tag  = $null }
-    $bWin  = Get-UIElement "btnMenuWinget";  if ($bWin)  { $bWin.Tag  = $null }
 
     switch ($PageName) {
         "install" {
@@ -73,53 +105,62 @@ function Show-Page {
 }
 
 function Test-WingetAvailable {
-    try {
-        $null = Get-Command winget -ErrorAction Stop
-        return $true
-    } catch {
-        [System.Windows.MessageBox]::Show(
-            "Winget (Windows Package Manager) is not installed.`nPlease install it from the Microsoft Store or GitHub.",
-            "Winget Not Found", "OK", "Warning")
-        return $false
-    }
+    $cmd = Get-Command winget -ErrorAction SilentlyContinue
+    if ($cmd) { return $true }
+    $appInst = Get-ChildItem -Path "$env:ProgramFiles\WindowsApps\Microsoft.DesktopAppInstaller_*_x64__8wekyb3d8bbwe\winget.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($appInst) { return $true }
+    [System.Windows.MessageBox]::Show(
+        "Winget (Windows Package Manager) is not installed or not accessible in this account.`nInstall 'App Installer' from the Microsoft Store or github.com/microsoft/winget-cli/releases.",
+        "Winget Not Found", "OK", "Warning")
+    return $false
 }
 
 # Hidden native-process runner shared by the UI thread and every background runspace.
-# CreateNoWindow keeps console tools (winget, powercfg, code) from flashing a window in the
-# -noConsole exe; stderr is drained asynchronously so a full stderr pipe cannot deadlock stdout.
 $script:VdNativeLib = @'
 #@include lib/VdNative.ps1
 '@
 . ([scriptblock]::Create($script:VdNativeLib))
 
+# Tweak state library loaded early so any background task can snapshot/restore immediately.
+$script:TweakStateLib = @'
+#@include lib/TweakState.ps1
+'@
+
+# Background task library (src/lib/Tasks.ps1), loaded into every task runspace.
+$script:VdTasksLib = @'
+#@include lib/Tasks.ps1
+'@
+
 # Completion watcher for background runspaces. Deliberately no closure: the tick handler and
 # OnComplete run in the script's scope, so script functions (Write-AppLog, Get-UIElement, ...)
 # resolve both in the compiled .exe and when the .ps1 is started with -File.
 function Watch-Runspace {
-    param($PS, $Handle, $Runspace, [scriptblock]$OnComplete)
+    param($PS, $Handle, $Runspace, [scriptblock]$OnComplete, [string]$Label = 'Task')
     $t = New-Object System.Windows.Threading.DispatcherTimer
     $t.Interval = [TimeSpan]::FromMilliseconds(400)
-    $t.Tag = @{ PS = $PS; Handle = $Handle; Runspace = $Runspace; OnComplete = $OnComplete }
+    $entry = @{ Timer = $t; PS = $PS; Handle = $Handle; Runspace = $Runspace; OnComplete = $OnComplete; Label = $Label }
+    $t.Tag = $entry
+    [void]$script:ActiveTasks.Add($entry)
     $t.Add_Tick({
         $st = $this.Tag
         if (-not $st.Handle.IsCompleted) { return }
         $this.Stop()
+        [void]$script:ActiveTasks.Remove($st)
         $result = $null
-        try { $result = $st.PS.EndInvoke($st.Handle) } catch { Write-AppLog "Background task failed: $($_.Exception.Message)" "ERROR" }
-        foreach ($e in @($st.PS.Streams.Error)) { Write-AppLog "Background task error: $($e.Exception.Message)" "ERROR" }
-        $st.PS.Dispose()
-        $st.Runspace.Close()
+        try {
+            try { $result = $st.PS.EndInvoke($st.Handle) } catch { Write-AppLog "Background task failed: $($_.Exception.Message)" "ERROR" }
+            foreach ($e in @($st.PS.Streams.Error)) { Write-AppLog "Background task error: $($e.Exception.Message)" "ERROR" }
+        } finally {
+            try { $st.PS.Dispose() } catch { Write-Verbose "PS dispose skipped." }
+            try { $st.Runspace.Close() } catch { Write-Verbose "Runspace close skipped." }
+            try { $st.Runspace.Dispose() } catch { Write-Verbose "Runspace dispose skipped." }
+        }
         if ($st.OnComplete) {
             try { & $st.OnComplete $result } catch { Write-AppLog "Completion handler failed: $($_.Exception.Message)" "ERROR" }
         }
     })
     $t.Start()
 }
-
-# Background task library (src/lib/Tasks.ps1), loaded into every task runspace.
-$script:VdTasksLib = @'
-#@include lib/Tasks.ps1
-'@
 
 # Context handed to a task: the window (for its Dispatcher) and the controls it may update.
 function New-VdTaskContext {
@@ -139,20 +180,27 @@ function Start-VdTask {
     [void]$ps.AddStatement().AddCommand($Command)
     foreach ($k in $Parameters.Keys) { [void]$ps.AddParameter($k, $Parameters[$k]) }
     $handle = $ps.BeginInvoke()
-    Watch-Runspace -PS $ps -Handle $handle -Runspace $runspace -OnComplete $OnComplete
+    Watch-Runspace -PS $ps -Handle $handle -Runspace $runspace -OnComplete $OnComplete -Label $Command
 }
 
 function Start-StreamingCommand {
-    param([string]$FileName, [string]$Arguments)
-    $shown = if ($FileName -eq "powershell.exe" -and $Arguments -match '-EncodedCommand') { "powershell.exe (script)" } else { "$FileName $Arguments" }
+    param(
+        [string]$FileName,
+        [string]$Arguments = '',
+        [string[]]$ArgList = @(),
+        [scriptblock]$OnComplete
+    )
+    Expand-AppLogDrawer
+    $displayArgs = if ($ArgList -and $ArgList.Count -gt 0) { Format-VdNativeArgList $ArgList } else { $Arguments }
+    $shown = if ($FileName -eq "powershell.exe" -and $displayArgs -match '-EncodedCommand') { "powershell.exe (script)" } else { "$FileName $displayArgs" }
     Write-AppLog $shown "CMD"
-    Start-VdTask 'Invoke-VdStream' @{ FileName = $FileName; Arguments = $Arguments; SH = (New-VdTaskContext) }
+    $taskParams = @{ FileName = $FileName; Arguments = $Arguments; ArgList = $ArgList; SH = (New-VdTaskContext) }
+    Start-VdTask 'Invoke-VdStream' $taskParams -OnComplete $OnComplete
 }
 
 function Start-PSStreamingCommand {
-    param([string]$PSScript)
+    param([string]$PSScript, [scriptblock]$OnComplete)
     $bytes = [System.Text.Encoding]::Unicode.GetBytes($PSScript)
     $encoded = [Convert]::ToBase64String($bytes)
-    Start-StreamingCommand "powershell.exe" "-NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded"
+    Start-StreamingCommand -FileName "powershell.exe" -ArgList @('-NonInteractive', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded) -OnComplete $OnComplete
 }
-

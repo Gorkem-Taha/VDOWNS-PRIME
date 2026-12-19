@@ -20,7 +20,7 @@ function Add-TweakGroup {
     $headerText.Text = $Title
     $headerText.FontSize = 16
     $headerText.FontWeight = "Bold"
-    $headerText.Foreground = $converter.ConvertFrom($Color)
+    $headerText.Foreground = Get-VdBrush $Color
     $headerText.Margin = [System.Windows.Thickness]::new(0, 0, 0, 12)
     [void]$innerStack.Children.Add($headerText)
 
@@ -30,18 +30,28 @@ function Add-TweakGroup {
     $sep.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
     [void]$innerStack.Children.Add($sep)
 
+    $snapNames = @()
+    if (Test-Path -LiteralPath "HKCU:\Software\VDOWNS\TweakState") {
+        try { $snapNames = @((Get-Item -LiteralPath "HKCU:\Software\VDOWNS\TweakState").GetValueNames()) } catch { $snapNames = @() }
+    }
+
     foreach ($t in $Tweaks) {
+        $hasSnap = ($snapNames -contains $t.Name)
         $cb = New-Object System.Windows.Controls.CheckBox
-        $cb.Content = $t.Name
+        $cb.Content = if ($hasSnap) { "$($t.Name)  [Snapshot saved]" } else { $t.Name }
+        if ($t.Desc) { $cb.ToolTip = $t.Desc }
         $cb.Foreground = $textBrush
         $cb.FontSize = 13
         $cb.Margin = [System.Windows.Thickness]::new(0, 5, 0, 5)
         $cb.Cursor = [System.Windows.Input.Cursors]::Hand
         [void]$innerStack.Children.Add($cb)
-        [void]$script:TweakList.Add(@{Check=$cb; Do=$t.Do; Undo=$t.Undo; Name=$t.Name; Tag=$t.Tag; State=$t.State})
+        $needsExp = if ($t.ContainsKey('NeedsExplorerRestart')) { [bool]$t.NeedsExplorerRestart } else { $false }
+        [void]$script:TweakList.Add(@{
+            Check = $cb; Do = $t.Do; Undo = $t.Undo; Name = $t.Name; Tag = $t.Tag
+            State = $t.State; NeedsExplorerRestart = $needsExp; Desc = $t.Desc
+        })
     }
 
     $group.Child = $innerStack
     if ($tweakContainer) { [void]$tweakContainer.Children.Add($group) }
 }
-

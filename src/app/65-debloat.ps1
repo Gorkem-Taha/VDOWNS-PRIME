@@ -1,35 +1,37 @@
 # =============================================================================
 # 11. DEBLOATER
 # =============================================================================
+# Use exact package names or publisher-qualified patterns to avoid matching unrelated third-party MSIX apps.
 $bloatItems = [ordered]@{
-    "News, Weather & Money" = @(@("*BingNews*","*BingWeather*","*BingFinance*"), "Removes Bing News, Weather, and Money apps", $true)
-    "Microsoft Solitaire"   = @(@("*MicrosoftSolitaireCollection*"), "Removes the pre-installed Solitaire game", $true)
-    "Get Help & Tips"       = @(@("*GetHelp*","*Getstarted*"), "Removes Get Help and Tips bloatware", $true)
-    "Feedback Hub"          = @(@("*WindowsFeedbackHub*"), "Removes the Feedback/Telemetry Hub", $true)
-    "Cortana"               = @(@("*Cortana*"), "Removes the legacy Cortana assistant", $true)
-    "People App"            = @(@("*Microsoft.People*"), "Removes People/Contacts integration", $false)
-    "Groove Music"          = @(@("*ZuneMusic*"), "Removes legacy Groove Music player", $false)
-    "Movies & TV"           = @(@("*ZuneVideo*"), "Removes Movies and TV app", $false)
-    "Disney+"               = @(@("*Disney*"), "Removes pre-provisioned Disney+ app", $false)
-    "3D Viewer & Paint 3D"  = @(@("*Microsoft3DViewer*","*MSPaint*"), "Removes 3D Viewer and Paint 3D", $false)
-    "Office Hub"            = @(@("*MicrosoftOfficeHub*"), "Removes My Office promotional app", $false)
-    "OneNote"               = @(@("*Office.OneNote*"), "Removes UWP OneNote app", $false)
-    "Skype"                 = @(@("*SkypeApp*"), "Removes consumer Skype", $false)
-    "Teams (Personal)"      = @(@("*Teams*"), "Removes personal Microsoft Teams", $false)
-    "Sticky Notes"          = @(@("*MicrosoftStickyNotes*"), "Removes Sticky Notes widget", $false)
-    "Voice Recorder"        = @(@("*WindowsSoundRecorder*"), "Removes Voice Recorder", $false)
-    "Calculator"            = @(@("*WindowsCalculator*"), "Removes Calculator (caution!)", $false)
-    "Windows Camera"        = @(@("*WindowsCamera*"), "Removes default Camera app", $false)
-    "Alarms & Clock"        = @(@("*WindowsAlarms*"), "Removes Alarms and Timer app", $false)
-    "Windows Maps"          = @(@("*WindowsMaps*"), "Removes offline Maps", $false)
-    "To-Do"                 = @(@("*Todos*"), "Removes Microsoft To-Do", $false)
-    "Mail & Calendar"       = @(@("*windowscommunicationsapps*"), "Removes Mail and Calendar", $false)
-    "Xbox Game Bar"         = @(@("*XboxGamingOverlay*","*XboxGameOverlay*"), "Removes Win+G Game Bar", $false)
-    "Xbox App & Identity"   = @(@("*XboxApp*","*XboxIdentityProvider*"), "Removes Xbox App", $false)
-    "Your Phone"            = @(@("*YourPhone*","*PhoneLink*"), "Removes Phone Link", $false)
-    "Mixed Reality"         = @(@("*MixedReality.Portal*"), "Removes VR/MR Portal", $false)
-    "Quick Assist"          = @(@("*QuickAssist*"), "Removes remote support tool", $false)
-    "Wallet / Pay"          = @(@("*Wallet*"), "Removes Microsoft Pay/Wallet", $false)
+    "News, Weather & Money"      = @(@("Microsoft.BingNews","Microsoft.BingWeather","Microsoft.BingFinance"), "Removes Bing News, Weather, and Money apps", $true)
+    "Microsoft Solitaire"        = @(@("Microsoft.MicrosoftSolitaireCollection"), "Removes the pre-installed Solitaire game", $true)
+    "Get Help & Tips"            = @(@("Microsoft.GetHelp","Microsoft.Getstarted"), "Removes Get Help and Tips (Warning: Win11 built-in troubleshooters rely on Get Help)", $false)
+    "Feedback Hub"               = @(@("Microsoft.WindowsFeedbackHub"), "Removes the Feedback/Telemetry Hub", $true)
+    "Cortana"                    = @(@("Microsoft.549981C3F5F10"), "Removes the standalone Cortana app (Win10 2004+ / Win11)", $true)
+    "People App"                 = @(@("Microsoft.People"), "Removes People/Contacts integration", $false)
+    "Media Player / Groove"      = @(@("Microsoft.ZuneMusic"), "Removes Media Player (Win11) / legacy Groove Music (Win10)", $false)
+    "Movies & TV"                = @(@("Microsoft.ZuneVideo"), "Removes Movies and TV app", $false)
+    "Disney+"                    = @(@("Disney.37853FC22B2CE"), "Removes pre-provisioned Disney+ Store app", $false)
+    "3D Viewer & Paint 3D"       = @(@("Microsoft.Microsoft3DViewer","Microsoft.MSPaint"), "Removes 3D Viewer and Paint 3D", $false)
+    "Office Hub"                 = @(@("Microsoft.MicrosoftOfficeHub"), "Removes My Office promotional app", $false)
+    "OneNote"                    = @(@("Microsoft.Office.OneNote"), "Removes UWP OneNote app", $false)
+    "Skype"                      = @(@("Microsoft.SkypeApp"), "Removes consumer Skype", $false)
+    "Teams (Personal / Chat)"    = @(@("MicrosoftTeams"), "Removes legacy personal Win11 Chat (keeps work/school MSTeams)", $false)
+    "Sticky Notes"               = @(@("Microsoft.MicrosoftStickyNotes"), "Removes Sticky Notes widget", $false)
+    "Voice Recorder"             = @(@("Microsoft.WindowsSoundRecorder"), "Removes Voice Recorder", $false)
+    "Calculator"                 = @(@("Microsoft.WindowsCalculator"), "Removes Calculator (caution!)", $false)
+    "Windows Camera"             = @(@("Microsoft.WindowsCamera"), "Removes default Camera app", $false)
+    "Alarms & Clock"             = @(@("Microsoft.WindowsAlarms"), "Removes Alarms and Timer app", $false)
+    "Windows Maps"               = @(@("Microsoft.WindowsMaps"), "Removes offline Maps", $false)
+    "To-Do"                      = @(@("Microsoft.Todos"), "Removes Microsoft To-Do", $false)
+    "Mail, Calendar & Outlook"   = @(@("microsoft.windowscommunicationsapps","Microsoft.OutlookForWindows"), "Removes legacy Mail/Calendar and new Outlook for Windows", $false)
+    "Xbox Game Bar"              = @(@("Microsoft.XboxGamingOverlay","Microsoft.XboxGameOverlay"), "Removes Win+G Game Bar (disable Game DVR too to avoid ms-gamingoverlay prompts)", $false)
+    "Xbox App"                   = @(@("Microsoft.XboxApp","Microsoft.GamingApp"), "Removes legacy Xbox Companion and modern Xbox app", $false)
+    "Xbox Identity Provider"     = @(@("Microsoft.XboxIdentityProvider"), "Caution: breaks sign-in for Game Pass, Minecraft, and Store games", $false)
+    "Your Phone / Phone Link"    = @(@("Microsoft.YourPhone","Microsoft.PhoneLink"), "Removes Phone Link", $false)
+    "Mixed Reality"              = @(@("Microsoft.MixedReality.Portal"), "Removes VR/MR Portal", $false)
+    "Quick Assist"               = @(@("MicrosoftCorporationII.QuickAssist"), "Removes remote support tool", $false)
+    "Wallet / Pay"               = @(@("Microsoft.Wallet"), "Removes Microsoft Pay/Wallet", $false)
 }
 
 foreach ($k in $bloatItems.Keys) {
@@ -83,7 +85,7 @@ if ($btnRemoveBloat) { $btnRemoveBloat.Add_Click({
         [System.Windows.MessageBox]::Show("No items selected.", "Info", "OK", "Information"); return
     }
     $result = [System.Windows.MessageBox]::Show(
-        "Selected apps will be PERMANENTLY removed from your user profile.`nSome system apps cannot be easily restored without PowerShell.`n`nAre you sure?",
+        "Selected apps ($($selected.Count)) will be PERMANENTLY removed from your user profile.`nSome system apps cannot be easily restored without PowerShell or Microsoft Store.`n`nAre you sure?",
         "Confirm Debloat", "YesNo", "Warning")
     if ($result -ne [System.Windows.MessageBoxResult]::Yes) { return }
 
@@ -102,9 +104,12 @@ if ($btnRemoveBloat) { $btnRemoveBloat.Add_Click({
         param($result)
         $totalRemoved = @($result) | Select-Object -Last 1
         $window.Cursor = [System.Windows.Input.Cursors]::Arrow
-        $btnRemoveBloat.IsEnabled = $true
+        if ($btnRemoveBloat) { $btnRemoveBloat.IsEnabled = $true }
+        if ($null -eq $totalRemoved) {
+            Write-AppLog "Debloat task did not return a count (check errors above)." "ERROR"
+            return
+        }
         Write-AppLog "Debloat sequence completed ($totalRemoved packages removed)!" "SUCCESS"
         [System.Windows.MessageBox]::Show("Cleanup operation complete! Total removed: $totalRemoved packages.", "Done", "OK", "Information")
     }
 }) }
-

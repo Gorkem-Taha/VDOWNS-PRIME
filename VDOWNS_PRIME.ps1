@@ -1142,28 +1142,94 @@ function Test-WingetAvailable {
 # CreateNoWindow keeps console tools (winget, powercfg, code) from flashing a window in the
 # -noConsole exe; stderr is drained asynchronously so a full stderr pipe cannot deadlock stdout.
 $script:VdNativeLib = @'
+# Register legacy OEM code pages (e.g. CP857 on Turkish Windows) on PowerShell 7 / .NET Core.
+try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { Write-Verbose "CodePagesEncodingProvider registration skipped." }
+
 function Get-VdProcessEncoding([string]$Encoding) {
     if ($Encoding -eq 'UTF8') { return (New-Object System.Text.UTF8Encoding($false)) }
-    return [System.Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+    if ($Encoding -eq 'UTF16' -or $Encoding -eq 'Unicode') { return [System.Text.Encoding]::Unicode }
+    try {
+        return [System.Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage)
+    } catch {
+        return (New-Object System.Text.UTF8Encoding($false))
+    }
+}
+
+# Windows CommandLineToArgvW-compliant quoting: double backslashes before quotes and before the closing quote.
+function Format-VdNativeArg([string]$Value) {
+    if ($null -eq $Value -or $Value -eq '') { return '""' }
+    if ($Value -notmatch '[\s"]') { return $Value }
+    $escaped = ($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
+function Format-VdNativeArgList([string[]]$ArgList) {
+    (@($ArgList) | ForEach-Object { Format-VdNativeArg $_ }) -join ' '
+}
+
+function Test-VdWingetPackageId([string]$Id) {
+    if ([string]::IsNullOrWhiteSpace($Id)) { return $false }
+    if ($Id.Length -gt 128) { return $false }
+    if ($Id -match '[\x00-\x1F\x7F"''\s\\]' -or $Id.StartsWith('-')) { return $false }
+    if ($Id -match '^[A-Za-z0-9][A-Za-z0-9_\-\+]*(\.[A-Za-z0-9_\-\+]+)+$') { return $true }
+    if ($Id -match '^[A-Za-z0-9]{12}$') { return $true }
+    return $false
+}
+
+function Test-VdHttpUrl([string]$Url) {
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    if ($Url -match '[\x00-\x1F\x7F\s"]') { return $false }
+    $uri = $null
+    if (-not [System.Uri]::TryCreate($Url, [System.UriKind]::Absolute, [ref]$uri)) { return $false }
+    if ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') { return $false }
+    return (-not [string]::IsNullOrWhiteSpace($uri.Host) -and $uri.Host -ne '.')
 }
 
 function Invoke-VdNative {
-    param([string]$File, [string[]]$ArgList = @(), [string]$Encoding = '')
+    param(
+        [string]$File,
+        [string[]]$ArgList = @(),
+        [string]$Encoding = '',
+        [int]$TimeoutMs = 0
+    )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $File
-    $psi.Arguments = (@($ArgList) | ForEach-Object { if ($_ -eq '' -or $_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+    $psi.Arguments = Format-VdNativeArgList $ArgList
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $enc = Get-VdProcessEncoding $Encoding
     $psi.StandardOutputEncoding = $enc
     $psi.StandardErrorEncoding = $enc
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $errTask = $proc.StandardError.ReadToEndAsync()
-    $out = $proc.StandardOutput.ReadToEnd()
-    $proc.WaitForExit()
-    [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = ($out -replace "`0", ''); Error = ($errTask.Result -replace "`0", '') }
+    $proc = $null
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        try { $proc.StandardInput.Close() } catch { Write-Verbose "Stdin close skipped." }
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        if ($TimeoutMs -gt 0) {
+            if (-not $proc.WaitForExit($TimeoutMs)) {
+                try { $proc.Kill() } catch { Write-Verbose "Kill after timeout skipped." }
+                throw "Process '$File' timed out after $TimeoutMs ms."
+            }
+        } else {
+            $proc.WaitForExit()
+        }
+        $out = $outTask.GetAwaiter().GetResult()
+        $err = $errTask.GetAwaiter().GetResult()
+        [pscustomobject]@{
+            ExitCode = $proc.ExitCode
+            Output   = ($out -replace "`0", '')
+            Error    = ($err -replace "`0", '')
+        }
+    } finally {
+        if ($proc) {
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch { Write-Verbose "Cleanup kill skipped." } }
+            $proc.Dispose()
+        }
+    }
 }
 
 # Inside runspaces that load this library, `powercfg` resolves to this hidden wrapper.
@@ -1177,12 +1243,18 @@ function powercfg {
 # Parse winget's fixed-width tables (list/search) by the header's column offsets instead of
 # splitting on runs of spaces, which broke on truncated names and adjacent columns.
 function ConvertFrom-VdWingetTable([string]$Text) {
-    # Normalize CRLF first; a bare CR inside a line is winget's progress redraw, keep what follows it
-    $lines = @(($Text -replace "`r`n", "`n") -split "`n" | ForEach-Object { ($_ -split "`r")[-1] })
+    # Normalize CRLF first; a bare CR inside a line is winget's progress redraw, keep the last non-empty segment
+    $lines = @(($Text -replace "`r`n", "`n") -split "`n" | ForEach-Object {
+        $segs = @($_ -split "`r" | Where-Object { $_ -ne '' })
+        if ($segs.Count -gt 0) { $segs[-1] } else { '' }
+    })
     $sep = -1
     for ($i = 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*-{10,}\s*$') { $sep = $i; break } }
     if ($sep -lt 1) { return }
-    $starts = @([regex]::Matches($lines[$sep - 1], '\S+') | ForEach-Object { $_.Index })
+    # Columns are separated by at least two spaces, so multi-word localized headers stay together
+    $headerMatches = @([regex]::Matches($lines[$sep - 1], '(?:^|(?<=\s{2}))\S+(?: \S+)*'))
+    $starts = @($headerMatches | ForEach-Object { $_.Index })
+    $headers = @($headerMatches | ForEach-Object { $_.Value.Trim() })
     if ($starts.Count -lt 3) { return }
     for ($i = $sep + 1; $i -lt $lines.Count; $i++) {
         $l = $lines[$i]
@@ -1194,7 +1266,17 @@ function ConvertFrom-VdWingetTable([string]$Text) {
         }
         $cells = @($cells)
         if (-not $cells[1]) { continue }
-        @{ Name = $cells[0]; Id = $cells[1]; Version = $cells[2]; Source = $(if ($starts.Count -ge 4) { $cells[-1] } else { '' }) }
+        $src = ''
+        if ($starts.Count -ge 5) {
+            $src = $cells[-1]
+        } elseif ($starts.Count -eq 4) {
+            $lastHdr = $headers[-1]
+            $lastVal = $cells[3]
+            if ($lastHdr -notmatch '^(Available|Match)' -and $lastVal -notmatch '^\d+(\.\d+)+' -and $lastVal -notmatch '^<\s*\d') {
+                $src = $lastVal
+            }
+        }
+        @{ Name = $cells[0]; Id = $cells[1]; Version = $cells[2]; Source = $src }
     }
 }
 '@
@@ -1233,11 +1315,19 @@ $script:VdTasksLib = @'
 # optionally ProgressBar/ProgressText. Every UI update is marshalled to the UI thread here, so the
 # task functions themselves never touch WPF objects. All UI helpers are no-ops without a window.
 
+function Test-VdDispatcherOpen($SH) {
+    if (-not ($SH -and $SH.Window -and $SH.Window.Dispatcher)) { return $false }
+    $disp = $SH.Window.Dispatcher
+    if ($disp.PSObject.Properties['HasShutdownStarted'] -and $disp.HasShutdownStarted) { return $false }
+    if ($disp.PSObject.Properties['HasShutdownFinished'] -and $disp.HasShutdownFinished) { return $false }
+    return $true
+}
+
 # Each helper calls Dispatcher.Invoke itself, with the [action] literal next to the values it
 # uses (the same pattern as the original handlers). UI errors never abort a background task.
 function Write-VdTaskLog {
     param($SH, [string]$Text, [string]$Type = 'INFO')
-    if (-not ($SH -and $SH.Window -and $SH.LogBox)) { return }
+    if (-not (Test-VdDispatcherOpen $SH) -or -not $SH.LogBox) { return }
     $line = "[$(Get-Date -Format 'HH:mm:ss')] [$Type] $Text`r`n"
     try { $SH.Window.Dispatcher.Invoke([action]{ $SH.LogBox.AppendText($line); $SH.LogBox.ScrollToEnd() }) }
     catch { Write-Verbose "Log line dropped: $($_.Exception.Message)" }
@@ -1245,16 +1335,17 @@ function Write-VdTaskLog {
 
 function Write-VdTaskRaw {
     param($SH, [string]$Text)
-    if (-not ($SH -and $SH.Window -and $SH.LogBox)) { return }
+    if (-not (Test-VdDispatcherOpen $SH) -or -not $SH.LogBox) { return }
     $line = "$Text`r`n"
     try { $SH.Window.Dispatcher.Invoke([action]{ $SH.LogBox.AppendText($line); $SH.LogBox.ScrollToEnd() }) }
     catch { Write-Verbose "Output line dropped: $($_.Exception.Message)" }
 }
 
 function Set-VdTaskProgress {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Used inside the Dispatcher [action] block')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Text', Justification = 'Used inside the Dispatcher [action] block')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Percent', Justification = 'Used inside the Dispatcher [action] block')]
     param($SH, [string]$Text, [int]$Percent)
-    if (-not ($SH -and $SH.Window)) { return }
+    if (-not (Test-VdDispatcherOpen $SH)) { return }
     try {
         $SH.Window.Dispatcher.Invoke([action]{
             if ($SH.ProgressText) { $SH.ProgressText.Text = $Text }
@@ -1264,53 +1355,109 @@ function Set-VdTaskProgress {
 }
 
 function Show-VdTaskMessage {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', '', Justification = 'Used inside the Dispatcher [action] block')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Text', Justification = 'Used inside the Dispatcher [action] block')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Title', Justification = 'Used inside the Dispatcher [action] block')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Buttons', Justification = 'Used inside the Dispatcher [action] block')]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'Icon', Justification = 'Used inside the Dispatcher [action] block')]
     param($SH, [string]$Text, [string]$Title, [string]$Buttons = 'OK', [string]$Icon = 'Information')
-    if (-not ($SH -and $SH.Window)) { return }
+    if (-not (Test-VdDispatcherOpen $SH)) { return }
     try { $SH.Window.Dispatcher.Invoke([action]{ [void][System.Windows.MessageBox]::Show($Text, $Title, $Buttons, $Icon) }) }
     catch { Write-Verbose "Message box skipped: $($_.Exception.Message)" }
 }
 
 # ---- winget -------------------------------------------------------------------------------
 
-$script:VdWingetAlreadyInstalled = -1978335189   # APPINSTALLER_CLI_ERROR_PACKAGE_ALREADY_INSTALLED
+$script:VdWingetUpdateNotApplicable = -1978335189   # 0x8A15002B APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE
+$script:VdWingetAlreadyInstalled    = -1978335135   # 0x8A150061 APPINSTALLER_CLI_ERROR_PACKAGE_ALREADY_INSTALLED
+$script:VdWingetNoAppsFound         = -1978335212   # 0x8A150014 APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND
+$script:VdWingetRebootRequired      = -1978334967   # 0x8A150109 APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_REQUIRED_TO_FINISH
+
+function Get-VdWingetExitStatus([int]$Code, [string]$Action) {
+    if ($Code -eq 0) { return 'Success' }
+    if ($Code -in @(3010, 1641, $script:VdWingetRebootRequired)) { return 'RebootRequired' }
+    if ($Action -eq 'install' -and $Code -in @($script:VdWingetAlreadyInstalled, $script:VdWingetUpdateNotApplicable)) { return 'AlreadyInstalled' }
+    if ($Action -eq 'uninstall' -and $Code -eq $script:VdWingetNoAppsFound) { return 'NotInstalled' }
+    return 'Failed'
+}
+
+function Get-VdErrorSnippet([string]$Output, [string]$ErrText) {
+    $combined = @()
+    if (-not [string]::IsNullOrWhiteSpace($ErrText)) { $combined += ($ErrText -split "`r?`n") }
+    if (-not [string]::IsNullOrWhiteSpace($Output)) { $combined += ($Output -split "`r?`n") }
+    $clean = @($combined | ForEach-Object { ($_ -split "`r")[-1].Trim() } | Where-Object {
+        $_ -ne '' -and $_ -notmatch '^[-\\|/]+$' -and $_ -notmatch '[\u2580-\u259F]'
+    })
+    if ($clean.Count -eq 0) { return '' }
+    return (($clean | Select-Object -Last 2) -join ' | ')
+}
 
 function Invoke-VdWingetBatch {
     param([object[]]$Apps, [ValidateSet('install', 'uninstall')][string]$Action, $SH)
     $verb = if ($Action -eq 'install') { 'Installing' } else { 'Uninstalling' }
-    $done = 0; $failed = 0; $i = 0; $total = @($Apps).Count
+    $done = 0; $failed = 0; $skipped = 0; $rebootNeeded = $false; $i = 0; $total = @($Apps).Count
+    if ($total -eq 0) { return }
     foreach ($app in $Apps) {
         $i++
-        Set-VdTaskProgress -SH $SH -Text "${verb}: $($app.Name) ($i / $total)" -Percent ([math]::Round(($i / $total) * 100))
+        Set-VdTaskProgress -SH $SH -Text "${verb}: $($app.Name) ($i / $total)" -Percent ([math]::Round((($i - 1) / $total) * 100))
         $wgArgs = if ($Action -eq 'install') {
             @('install', '--id', $app.Id, '-e', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity')
         } else {
             @('uninstall', '--id', $app.Id, '-e', '--silent', '--accept-source-agreements', '--disable-interactivity', '--force')
         }
+        if ($Action -eq 'install' -and $app.Source) { $wgArgs += @('--source', "$($app.Source)") }
         try {
-            $code = (Invoke-VdNative 'winget.exe' $wgArgs 'UTF8').ExitCode
-            if ($code -eq 0) {
-                $done++
-                Write-VdTaskLog -SH $SH -Text "$(if ($Action -eq 'install') { 'Installed' } else { 'Uninstalled' }): $($app.Name)" -Type 'SUCCESS'
-            } elseif ($Action -eq 'install' -and $code -eq $script:VdWingetAlreadyInstalled) {
-                Write-VdTaskLog -SH $SH -Text "Already installed: $($app.Name)" -Type 'INFO'
-            } else {
-                $failed++
-                Write-VdTaskLog -SH $SH -Text "Failed to $Action $($app.Name) (winget exit code $code)" -Type 'ERROR'
+            $res = Invoke-VdNative 'winget.exe' $wgArgs 'UTF8'
+            $code = $res.ExitCode
+            $status = Get-VdWingetExitStatus -Code $code -Action $Action
+            switch ($status) {
+                'Success' {
+                    $done++
+                    Write-VdTaskLog -SH $SH -Text "$(if ($Action -eq 'install') { 'Installed' } else { 'Uninstalled' }): $($app.Name)" -Type 'SUCCESS'
+                }
+                'RebootRequired' {
+                    $done++; $rebootNeeded = $true
+                    Write-VdTaskLog -SH $SH -Text "$(if ($Action -eq 'install') { 'Installed' } else { 'Uninstalled' }) (reboot required): $($app.Name)" -Type 'WARN'
+                }
+                'AlreadyInstalled' {
+                    $skipped++
+                    Write-VdTaskLog -SH $SH -Text "Already installed: $($app.Name)" -Type 'INFO'
+                }
+                'NotInstalled' {
+                    $skipped++
+                    Write-VdTaskLog -SH $SH -Text "Not installed (skipped): $($app.Name)" -Type 'INFO'
+                }
+                default {
+                    $failed++
+                    $detail = Get-VdErrorSnippet -Output $res.Output -ErrText $res.Error
+                    $suffix = if ($detail) { " - $detail" } else { '' }
+                    Write-VdTaskLog -SH $SH -Text "Failed to $Action $($app.Name) (winget exit code $code)$suffix" -Type 'ERROR'
+                }
             }
         } catch {
             $failed++
             Write-VdTaskLog -SH $SH -Text "$($app.Name) - $($_.Exception.Message)" -Type 'ERROR'
         }
+        Set-VdTaskProgress -SH $SH -Text "${verb}: $($app.Name) ($i / $total)" -Percent ([math]::Round(($i / $total) * 100))
     }
-    Set-VdTaskProgress -SH $SH -Text "All ${Action}s completed!" -Percent 100
-    Write-VdTaskLog -SH $SH -Text "$verb finished: $done succeeded, $failed failed, $($total - $done - $failed) skipped." -Type 'INFO'
+    $summary = "$verb finished: $done succeeded, $failed failed, $skipped skipped."
+    if ($rebootNeeded) { $summary += ' Restart required.' }
+    Set-VdTaskProgress -SH $SH -Text $summary -Percent 100
+    Write-VdTaskLog -SH $SH -Text $summary -Type $(if ($failed -gt 0) { 'WARN' } else { 'INFO' })
 }
 
 function Invoke-VdWingetQuery {
-    param([ValidateSet('list', 'search')][string]$Kind, [string]$Query)
-    $wgArgs = if ($Kind -eq 'list') { @('list') } else { @('search', $Query) }
-    $r = Invoke-VdNative 'winget.exe' ($wgArgs + @('--accept-source-agreements', '--disable-interactivity')) 'UTF8'
+    param([ValidateSet('list', 'search')][string]$Kind, [string]$Query, $SH)
+    $wgArgs = if ($Kind -eq 'list') {
+        @('list', '--accept-source-agreements', '--disable-interactivity')
+    } else {
+        $cleanQuery = if ($null -eq $Query) { '' } else { ($Query -replace '[\x00-\x1F\x7F]', '').Trim() }
+        @('search', '--query', $cleanQuery, '--accept-source-agreements', '--disable-interactivity')
+    }
+    $r = Invoke-VdNative 'winget.exe' $wgArgs 'UTF8'
+    if ($r.ExitCode -ne 0 -and $r.ExitCode -ne $script:VdWingetNoAppsFound) {
+        $detail = Get-VdErrorSnippet -Output $r.Output -ErrText $r.Error
+        Write-VdTaskLog -SH $SH -Text "Winget $Kind returned exit code $($r.ExitCode)$(if ($detail) { ": $detail" })" -Type 'ERROR'
+    }
     @(ConvertFrom-VdWingetTable $r.Output)
 }
 
@@ -1323,28 +1470,51 @@ function Invoke-VdTweakBatch {
     param([object[]]$Tweaks, [ValidateSet('Apply', 'Revert')][string]$Mode, $SH)
     $ErrorActionPreference = 'Stop'
     $count = 0
+    $restartExplorer = $false
     foreach ($item in $Tweaks) {
         $tName = $item.Name
+        $hadSnap = $false
+        $savedNewSnap = $false
         try {
             $global:LASTEXITCODE = 0
             if ($Mode -eq 'Apply') {
+                if ($item.State -and (Test-Path $VdStateRoot)) {
+                    $hadSnap = ((Get-Item -Path $VdStateRoot).GetValueNames() -contains $tName)
+                }
                 Save-VdTweakState $tName $item.State
+                $savedNewSnap = (-not $hadSnap) -and [bool]$item.State
                 foreach ($e in @($item.State)) { if ($e -and $e.Reg -and -not (Test-Path -LiteralPath $e.Reg)) { New-Item -Path $e.Reg -Force | Out-Null } }
                 $null = & ([scriptblock]::Create($item.ScriptStr))
                 $how = ''
             } else {
-                $how = if (Restore-VdTweakState $tName) { ' - original state restored' } else { $null = & ([scriptblock]::Create($item.ScriptStr)); ' - default undo applied (no snapshot)' }
+                $restored = Restore-VdTweakState $tName
+                if ($restored) {
+                    $how = ' - original state restored'
+                } else {
+                    foreach ($e in @($item.State)) { if ($e -and $e.Reg -and -not (Test-Path -LiteralPath $e.Reg)) { New-Item -Path $e.Reg -Force | Out-Null } }
+                    $null = & ([scriptblock]::Create($item.ScriptStr))
+                    $how = ' - default undo applied (no snapshot)'
+                }
             }
             if ($LASTEXITCODE -ne 0) { throw "command exited with code $LASTEXITCODE" }
             $count++
+            $needsExp = if ($item.ContainsKey('NeedsExplorerRestart')) { [bool]$item.NeedsExplorerRestart } else { $true }
+            if ($needsExp) { $restartExplorer = $true }
             Write-VdTaskLog -SH $SH -Text "$(if ($Mode -eq 'Apply') { 'Applied' } else { 'Reverted' }): $tName$how" -Type 'SUCCESS'
         } catch {
+            if ($Mode -eq 'Apply' -and $savedNewSnap -and (Test-Path $VdStateRoot)) {
+                Remove-ItemProperty -Path $VdStateRoot -Name $tName -Force -ErrorAction SilentlyContinue
+            }
             Write-VdTaskLog -SH $SH -Text "Failed to $($Mode.ToLower()): $tName - $($_.Exception.Message)" -Type 'ERROR'
         }
     }
-    if ($count -gt 0) {
+    if ($count -gt 0 -and $restartExplorer) {
         Write-VdTaskLog -SH $SH -Text 'Refreshing Windows Explorer...' -Type 'INFO'
         Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 600
+        if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {
+            try { Start-Process 'explorer.exe' -ErrorAction SilentlyContinue } catch { Write-Verbose "Explorer restart skipped." }
+        }
     }
     return $count
 }
@@ -1354,11 +1524,23 @@ function Invoke-VdTweakBatch {
 function Invoke-VdDebloat {
     param([object[]]$Items, [bool]$Provisioned, $SH)
     $removed = 0
-    $allPkgs = @(Get-AppxPackage)   # enumerate once, not once per pattern
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        try { Import-Module Appx -UseWindowsPowerShell -WarningAction SilentlyContinue -ErrorAction SilentlyContinue } catch { Write-Verbose "Appx compat import skipped." }
+    }
+    try {
+        $allPkgs = @(Get-AppxPackage -ErrorAction Stop | Where-Object { -not $_.NonRemovable -and -not $_.IsFramework })
+    } catch {
+        Write-VdTaskLog -SH $SH -Text "Could not enumerate installed Store apps: $($_.Exception.Message)" -Type 'ERROR'
+        return 0
+    }
     $allProv = if ($Provisioned) { @(Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue) } else { @() }
+    $seenPkgs = @{}
+    $seenProv = @{}
     foreach ($item in $Items) {
         foreach ($p in $item.Patterns) {
             foreach ($pkg in @($allPkgs | Where-Object { $_.Name -like $p })) {
+                if ($seenPkgs.ContainsKey($pkg.PackageFullName)) { continue }
+                $seenPkgs[$pkg.PackageFullName] = $true
                 try {
                     Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
                     $removed++
@@ -1368,6 +1550,8 @@ function Invoke-VdDebloat {
                 }
             }
             foreach ($prov in @($allProv | Where-Object { $_.DisplayName -like $p })) {
+                if ($seenProv.ContainsKey($prov.PackageName)) { continue }
+                $seenProv[$prov.PackageName] = $true
                 try {
                     Remove-AppxProvisionedPackage -Online -PackageName $prov.PackageName -ErrorAction Stop | Out-Null
                     $removed++
@@ -1385,21 +1569,30 @@ function Invoke-VdDebloat {
 
 # Streams a process' stdout into the log line by line; stderr is drained asynchronously.
 function Invoke-VdStream {
-    param([string]$FileName, [string]$Arguments, $SH)
+    param(
+        [string]$FileName,
+        [string]$Arguments = '',
+        [string[]]$ArgList = @(),
+        $SH
+    )
     $exitCode = $null
+    $proc = $null
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $FileName
-        $psi.Arguments = $Arguments
+        $psi.Arguments = if ($ArgList -and $ArgList.Count -gt 0) { Format-VdNativeArgList $ArgList } else { $Arguments }
+        $psi.RedirectStandardInput = $true
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
-        # winget writes UTF-8; classic tools use the OEM code page (sfc emits UTF-16, NULs stripped below)
-        $enc = Get-VdProcessEncoding $(if ($FileName -match '^winget(\.exe)?$') { 'UTF8' } else { '' })
+        # winget writes UTF-8; sfc writes UTF-16LE; classic tools use the OEM code page
+        $encMode = if ($FileName -match '(^|[\\/])winget(\.exe)?$') { 'UTF8' } elseif ($FileName -match '(^|[\\/])sfc(\.exe)?$') { 'UTF16' } else { '' }
+        $enc = Get-VdProcessEncoding $encMode
         $psi.StandardOutputEncoding = $enc
         $psi.StandardErrorEncoding = $enc
         $proc = [System.Diagnostics.Process]::Start($psi)
+        try { $proc.StandardInput.Close() } catch { Write-Verbose "Stream stdin close skipped." }
         $errTask = $proc.StandardError.ReadToEndAsync()
         while ($null -ne ($line = $proc.StandardOutput.ReadLine())) {
             $line = ($line -replace "`0", '').TrimEnd()
@@ -1413,53 +1606,133 @@ function Invoke-VdStream {
         $exitCode = $proc.ExitCode
     } catch {
         Write-VdTaskRaw -SH $SH -Text "ERROR: $($_.Exception.Message)"
+    } finally {
+        if ($proc) {
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch { Write-Verbose "Stream cleanup kill skipped." } }
+            $proc.Dispose()
+        }
     }
-    $status = if ($null -eq $exitCode) { 'FAILED TO START' } elseif ($exitCode -eq 0) { 'COMPLETED (exit code 0)' } else { "FINISHED WITH ERRORS (exit code $exitCode)" }
+    $isWinget = ($FileName -match '(^|[\\/])winget(\.exe)?$')
+    $status = if ($null -eq $exitCode) {
+        'FAILED TO START'
+    } elseif ($exitCode -eq 0) {
+        'COMPLETED (exit code 0)'
+    } elseif ($exitCode -eq 3010) {
+        'COMPLETED (restart required, exit code 3010)'
+    } elseif ($isWinget -and $exitCode -in @($script:VdWingetUpdateNotApplicable, $script:VdWingetAlreadyInstalled)) {
+        'COMPLETED (already up to date)'
+    } else {
+        "FINISHED WITH ERRORS (exit code $exitCode)"
+    }
     Write-VdTaskRaw -SH $SH -Text "`r`n--- PROCESS $status ---"
     return $exitCode
 }
 
+# ---- safe temp cleanup --------------------------------------------------------------------
 
+function Clear-VdTempDirectory {
+    param([string]$TempPath)
+    if ([string]::IsNullOrWhiteSpace($TempPath)) { throw "Refused temp cleanup: target path is empty." }
+    if (-not [System.IO.Path]::IsPathRooted($TempPath)) { throw "Refused temp cleanup: path is not rooted ($TempPath)." }
+    $full = [System.IO.Path]::GetFullPath($TempPath).TrimEnd('\', '/')
+    if ($full.Length -le 3) { throw "Refused temp cleanup: path points to drive root ($full)." }
+    if (-not (Test-Path -LiteralPath $full -PathType Container)) { return [pscustomobject]@{ Removed = 0; Skipped = 0 } }
+    $rootItem = Get-Item -LiteralPath $full -Force -ErrorAction Stop
+    if (($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refused temp cleanup: target directory is a reparse point ($full)."
+    }
 
-# ---- backup / restore / Quick Boost (bodies moved verbatim from the click handlers) -------
+    $removed = 0; $skipped = 0
+    foreach ($child in @(Get-ChildItem -LiteralPath $full -Force -ErrorAction SilentlyContinue)) {
+        # Never follow NTFS junctions or symlinks when deleting as Administrator
+        if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $skipped++
+            continue
+        }
+        # Never remove active VDOWNS scratch folders
+        if ($child.Name -like 'VDOWNS_*') {
+            $skipped++
+            continue
+        }
+        try {
+            if ($child.PSIsContainer) {
+                $hasLink = @(Get-ChildItem -LiteralPath $child.FullName -Recurse -Force -ErrorAction SilentlyContinue | Where-Object { ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 }).Count -gt 0
+                if ($hasLink) { $skipped++; continue }
+            }
+            Remove-Item -LiteralPath $child.FullName -Recurse -Force -ErrorAction Stop
+            $removed++
+        } catch {
+            $skipped++
+        }
+    }
+    return [pscustomobject]@{ Removed = $removed; Skipped = $skipped }
+}
+
+function New-VdWorkDir([string]$Prefix) {
+    $base = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        Join-Path $env:LOCALAPPDATA "VDOWNS\Temp"
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:TEMP)) {
+        $env:TEMP
+    } else {
+        [System.IO.Path]::GetTempPath()
+    }
+    $dir = Join-Path $base ("VDOWNS_${Prefix}_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+    return $dir
+}
+
+# ---- backup / restore / Quick Boost -------------------------------------------------------
 
 function Invoke-VdConfigBackup {
     param([string]$DestZip, $SH)
+    $tempDir = $null
+    $tmpZip = "$DestZip.tmp"
     try {
-        $tempDir = Join-Path $env:TEMP "VDOWNS_Backup_Temp"
-        if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
-        New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+        $tempDir = New-VdWorkDir 'Backup'
+        $backedUp = 0
 
         # 1. VS Code Settings & Extensions Manifest
         $vscodePath = Join-Path $env:APPDATA "Code\User"
-        if (Test-Path $vscodePath) {
+        if (Test-Path -LiteralPath $vscodePath) {
             $vsTarget = Join-Path $tempDir "VSCode_User"
             New-Item -ItemType Directory -Path $vsTarget -Force | Out-Null
-            Get-ChildItem -Path $vscodePath -Exclude "workspaceStorage", "globalStorage", "History" | Copy-Item -Destination $vsTarget -Recurse -Force -EA SilentlyContinue
-            Write-VdTaskLog -SH $SH -Text "Backed up VS Code user configurations." -Type "INFO"
+            $vsItems = @(Get-ChildItem -LiteralPath $vscodePath -Exclude "workspaceStorage", "globalStorage", "History" -ErrorAction SilentlyContinue)
+            if ($vsItems.Count -gt 0) {
+                $vsItems | Copy-Item -Destination $vsTarget -Recurse -Force -ErrorAction Stop
+                $backedUp++
+                Write-VdTaskLog -SH $SH -Text "Backed up VS Code user configurations." -Type "INFO"
+            }
         }
         try {
             $codeCmd = Get-Command code -ErrorAction SilentlyContinue
             if ($codeCmd) {
                 $r = Invoke-VdNative 'cmd.exe' @('/d', '/c', 'code', '--list-extensions') 'UTF8'
-                Set-Content -Path (Join-Path $tempDir "vscode_extensions.txt") -Value $r.Output -Encoding UTF8
-                Write-VdTaskLog -SH $SH -Text "Exported VS Code extensions manifest." -Type "INFO"
+                if ($r.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($r.Output)) {
+                    Set-Content -LiteralPath (Join-Path $tempDir "vscode_extensions.txt") -Value $r.Output -Encoding UTF8 -ErrorAction Stop
+                    $backedUp++
+                    Write-VdTaskLog -SH $SH -Text "Exported VS Code extensions manifest." -Type "INFO"
+                }
             }
         } catch { Write-VdTaskLog -SH $SH -Text "Could not export the VS Code extension list: $($_.Exception.Message)" -Type "WARN" }
 
         # 2. Cursor Settings
         $cursorPath = Join-Path $env:APPDATA "Cursor\User"
-        if (Test-Path $cursorPath) {
+        if (Test-Path -LiteralPath $cursorPath) {
             $curTarget = Join-Path $tempDir "Cursor_User"
             New-Item -ItemType Directory -Path $curTarget -Force | Out-Null
-            Get-ChildItem -Path $cursorPath -Exclude "workspaceStorage", "globalStorage", "History" | Copy-Item -Destination $curTarget -Recurse -Force -EA SilentlyContinue
-            Write-VdTaskLog -SH $SH -Text "Backed up Cursor user configurations." -Type "INFO"
+            $curItems = @(Get-ChildItem -LiteralPath $cursorPath -Exclude "workspaceStorage", "globalStorage", "History" -ErrorAction SilentlyContinue)
+            if ($curItems.Count -gt 0) {
+                $curItems | Copy-Item -Destination $curTarget -Recurse -Force -ErrorAction Stop
+                $backedUp++
+                Write-VdTaskLog -SH $SH -Text "Backed up Cursor user configurations." -Type "INFO"
+            }
         }
 
         # 3. Git Config
         $gitConfig = Join-Path $env:USERPROFILE ".gitconfig"
-        if (Test-Path $gitConfig) {
-            Copy-Item $gitConfig -Destination (Join-Path $tempDir ".gitconfig") -Force -EA SilentlyContinue
+        if (Test-Path -LiteralPath $gitConfig) {
+            Copy-Item -LiteralPath $gitConfig -Destination (Join-Path $tempDir ".gitconfig") -Force -ErrorAction Stop
+            $backedUp++
             Write-VdTaskLog -SH $SH -Text "Backed up Git configuration (.gitconfig)." -Type "INFO"
         }
 
@@ -1467,63 +1740,91 @@ function Invoke-VdConfigBackup {
         $docsDir = [Environment]::GetFolderPath('MyDocuments')
         $winPsProfile = Join-Path $docsDir "WindowsPowerShell\Microsoft.PowerShell_profile.ps1"
         $pwshProfile  = Join-Path $docsDir "PowerShell\Microsoft.PowerShell_profile.ps1"
-        if (Test-Path $winPsProfile) {
-            Copy-Item $winPsProfile -Destination (Join-Path $tempDir "Microsoft.PowerShell_profile.ps1") -Force -EA SilentlyContinue
+        if (Test-Path -LiteralPath $winPsProfile) {
+            Copy-Item -LiteralPath $winPsProfile -Destination (Join-Path $tempDir "Microsoft.PowerShell_profile.ps1") -Force -ErrorAction Stop
+            $backedUp++
             Write-VdTaskLog -SH $SH -Text "Backed up Windows PowerShell profile." -Type "INFO"
         }
-        if (Test-Path $pwshProfile) {
-            Copy-Item $pwshProfile -Destination (Join-Path $tempDir "PowerShell7_profile.ps1") -Force -EA SilentlyContinue
+        if (Test-Path -LiteralPath $pwshProfile) {
+            Copy-Item -LiteralPath $pwshProfile -Destination (Join-Path $tempDir "PowerShell7_profile.ps1") -Force -ErrorAction Stop
+            $backedUp++
             Write-VdTaskLog -SH $SH -Text "Backed up PowerShell 7 profile." -Type "INFO"
         }
 
         # 5. Windows Terminal
         $wtPath = Join-Path $env:LOCALAPPDATA "Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"
-        if (Test-Path $wtPath) {
-            Copy-Item $wtPath -Destination (Join-Path $tempDir "Terminal_settings.json") -Force -EA SilentlyContinue
+        if (Test-Path -LiteralPath $wtPath) {
+            Copy-Item -LiteralPath $wtPath -Destination (Join-Path $tempDir "Terminal_settings.json") -Force -ErrorAction Stop
+            $backedUp++
             Write-VdTaskLog -SH $SH -Text "Backed up Windows Terminal settings." -Type "INFO"
         }
 
         # 6. Notepad++
         $nppPath = Join-Path $env:APPDATA "Notepad++"
-        if (Test-Path $nppPath) {
-            Copy-Item $nppPath -Destination (Join-Path $tempDir "NotepadPlusPlus") -Recurse -Force -EA SilentlyContinue
+        if (Test-Path -LiteralPath $nppPath) {
+            Copy-Item -LiteralPath $nppPath -Destination (Join-Path $tempDir "NotepadPlusPlus") -Recurse -Force -ErrorAction Stop
+            $backedUp++
             Write-VdTaskLog -SH $SH -Text "Backed up Notepad++ settings." -Type "INFO"
         }
 
         # 7. SSH Config (host mappings only, keys excluded for safety)
         $sshConfig = Join-Path $env:USERPROFILE ".ssh\config"
-        if (Test-Path $sshConfig) {
+        if (Test-Path -LiteralPath $sshConfig) {
             $sshTarget = Join-Path $tempDir "SSH_Config"
             New-Item -ItemType Directory -Path $sshTarget -Force | Out-Null
-            Copy-Item $sshConfig -Destination (Join-Path $sshTarget "config") -Force -EA SilentlyContinue
+            Copy-Item -LiteralPath $sshConfig -Destination (Join-Path $sshTarget "config") -Force -ErrorAction Stop
+            $backedUp++
             Write-VdTaskLog -SH $SH -Text "Backed up SSH host mappings." -Type "INFO"
         }
 
-        # Compress
-        Write-VdTaskLog -SH $SH -Text "Compressing developer backup snapshot into ZIP..." -Type "ACTION"
-        if (Test-Path $destZip) { Remove-Item $destZip -Force }
-        Compress-Archive -Path "$tempDir\*" -DestinationPath $destZip -Force
-        Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($backedUp -eq 0 -or @(Get-ChildItem -LiteralPath $tempDir).Count -eq 0) {
+            Write-VdTaskLog -SH $SH -Text "No supported developer configurations found to back up. Existing archive untouched." -Type "WARN"
+            Show-VdTaskMessage -SH $SH -Text "No supported developer configurations were found on this account." -Title "Nothing to Back Up" -Buttons "OK" -Icon "Warning"
+            return
+        }
 
-        Write-VdTaskLog -SH $SH -Text "AppData Developer Backup completed successfully: $destZip" -Type "SUCCESS"
-        Show-VdTaskMessage -SH $SH -Text "AppData configurations backup complete!`nFile: $destZip" -Title "Backup Complete" -Buttons "OK" -Icon "Information"
+        # Compress to temp file first, then atomically replace destination so failed compress never deletes an existing backup
+        Write-VdTaskLog -SH $SH -Text "Compressing developer backup snapshot into ZIP..." -Type "ACTION"
+        if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force }
+        Compress-Archive -Path "$tempDir\*" -DestinationPath $tmpZip -Force -ErrorAction Stop
+        Move-Item -LiteralPath $tmpZip -Destination $DestZip -Force -ErrorAction Stop
+
+        Write-VdTaskLog -SH $SH -Text "AppData Developer Backup completed successfully ($backedUp item groups): $DestZip" -Type "SUCCESS"
+        Show-VdTaskMessage -SH $SH -Text "AppData configurations backup complete!`nFile: $DestZip" -Title "Backup Complete" -Buttons "OK" -Icon "Information"
     } catch {
         Write-VdTaskLog -SH $SH -Text "Backup failed: $($_.Exception.Message)" -Type "ERROR"
+    } finally {
+        if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue }
+        if ($tempDir -and (Test-Path -LiteralPath $tempDir)) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
 function Invoke-VdConfigRestore {
-    param([string]$SrcZip, $SH)
+    param(
+        [string]$SrcZip,
+        $SH,
+        [int]$MaxEntries = 2000,
+        [long]$MaxTotalBytes = 536870912
+    )
+    $tempDir = $null
+    $safetyDir = $null
     try {
-        $tempDir = Join-Path $env:TEMP "VDOWNS_Restore_Temp"
-        if (Test-Path $tempDir) { Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
-        # Extract manually so no entry can escape the temp folder (zip-slip)
+        $tempDir = New-VdWorkDir 'Restore'
+        # Extract manually so no entry can escape the temp folder (zip-slip) or exhaust disk space (zip-bomb)
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
-        $rootFull = [System.IO.Path]::GetFullPath($tempDir).TrimEnd('\') + '\'
-        $zip = [System.IO.Compression.ZipFile]::OpenRead($srcZip)
+        $sep = [System.IO.Path]::DirectorySeparatorChar
+        $rootFull = [System.IO.Path]::GetFullPath($tempDir).TrimEnd('\', '/') + $sep
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($SrcZip)
         try {
+            if ($zip.Entries.Count -gt $MaxEntries) {
+                throw "Archive contains too many entries ($($zip.Entries.Count) > $MaxEntries); restore aborted."
+            }
+            [long]$totalUncompressed = 0
             foreach ($entry in $zip.Entries) {
+                $totalUncompressed += $entry.Length
+                if ($totalUncompressed -gt $MaxTotalBytes) {
+                    throw "Archive exceeds maximum safe uncompressed size ($([math]::Round($MaxTotalBytes / 1MB)) MB); restore aborted."
+                }
                 $target = [System.IO.Path]::GetFullPath((Join-Path $tempDir $entry.FullName))
                 if (-not $target.StartsWith($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
                     throw "Unsafe path in archive, restore aborted: $($entry.FullName)"
@@ -1539,51 +1840,56 @@ function Invoke-VdConfigRestore {
 
         # Save everything that is about to be overwritten; abort if that fails
         $docsDirSafe = [Environment]::GetFolderPath('MyDocuments')
-        $safetyDir = Join-Path $env:LOCALAPPDATA ("VDOWNS\PreRestore_" + (Get-Date -Format 'yyyyMMdd_HHmmss'))
+        $localBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $env:LOCALAPPDATA } else { [System.IO.Path]::GetTempPath() }
+        $safetyDir = Join-Path $localBase ("VDOWNS\PreRestore_" + (Get-Date -Format 'yyyyMMdd_HHmmss'))
         $currentItems = @(
             @{ Zip = "VSCode_User";                      Path = (Join-Path $env:APPDATA "Code\User"); Dir = $true },
             @{ Zip = "Cursor_User";                      Path = (Join-Path $env:APPDATA "Cursor\User"); Dir = $true },
             @{ Zip = ".gitconfig";                       Path = (Join-Path $env:USERPROFILE ".gitconfig") },
             @{ Zip = "Microsoft.PowerShell_profile.ps1"; Path = (Join-Path $docsDirSafe "WindowsPowerShell\Microsoft.PowerShell_profile.ps1") },
             @{ Zip = "PowerShell7_profile.ps1";          Path = (Join-Path $docsDirSafe "PowerShell\Microsoft.PowerShell_profile.ps1") },
-            @{ Zip = "Terminal_settings.json";           Path = (Join-Path $env:LOCALAPPDATA "Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json") },
+            @{ Zip = "Terminal_settings.json";           Path = (Join-Path $localBase "Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json") },
             @{ Zip = "NotepadPlusPlus";                  Path = (Join-Path $env:APPDATA "Notepad++"); Dir = $true },
             @{ Zip = "SSH_Config";                       Path = (Join-Path $env:USERPROFILE ".ssh\config") }
         )
         $saved = 0
         foreach ($ci in $currentItems) {
-            if (-not (Test-Path (Join-Path $tempDir $ci.Zip)) -or -not (Test-Path $ci.Path)) { continue }
+            if (-not (Test-Path -LiteralPath (Join-Path $tempDir $ci.Zip)) -or -not (Test-Path -LiteralPath $ci.Path)) { continue }
             $dest = Join-Path $safetyDir $ci.Zip
             if ($ci.Dir) {
                 New-Item -ItemType Directory -Path $dest -Force -ErrorAction Stop | Out-Null
-                Get-ChildItem -Path $ci.Path -Exclude "workspaceStorage", "globalStorage", "History" | Copy-Item -Destination $dest -Recurse -Force -ErrorAction Stop
+                $existing = @(Get-ChildItem -LiteralPath $ci.Path -Exclude "workspaceStorage", "globalStorage", "History" -ErrorAction SilentlyContinue)
+                if ($existing.Count -gt 0) { $existing | Copy-Item -Destination $dest -Recurse -Force -ErrorAction Stop }
             } else {
                 New-Item -ItemType Directory -Path (Split-Path $dest -Parent) -Force -ErrorAction Stop | Out-Null
-                Copy-Item -Path $ci.Path -Destination $dest -Force -ErrorAction Stop
+                Copy-Item -LiteralPath $ci.Path -Destination $dest -Force -ErrorAction Stop
             }
             $saved++
         }
         if ($saved -gt 0) { Write-VdTaskLog -SH $SH -Text "Current settings saved before restore: $safetyDir" -Type "INFO" }
 
         # Restore VS Code
-        if (Test-Path "$tempDir\VSCode_User") {
+        $vsSrc = Join-Path $tempDir "VSCode_User"
+        if ((Test-Path -LiteralPath $vsSrc) -and @(Get-ChildItem -LiteralPath $vsSrc).Count -gt 0) {
             $vscodeDest = Join-Path $env:APPDATA "Code\User"
-            New-Item -ItemType Directory -Path $vscodeDest -Force | Out-Null
-            Copy-Item "$tempDir\VSCode_User\*" -Destination $vscodeDest -Recurse -Force
+            New-Item -ItemType Directory -Path $vscodeDest -Force -ErrorAction Stop | Out-Null
+            Get-ChildItem -LiteralPath $vsSrc | Copy-Item -Destination $vscodeDest -Recurse -Force -ErrorAction Stop
             Write-VdTaskLog -SH $SH -Text "Restored VS Code configurations." -Type "SUCCESS"
         }
 
         # Restore Git Config
-        if (Test-Path "$tempDir\.gitconfig") {
-            Copy-Item "$tempDir\.gitconfig" -Destination (Join-Path $env:USERPROFILE ".gitconfig") -Force
+        $gitSrc = Join-Path $tempDir ".gitconfig"
+        if (Test-Path -LiteralPath $gitSrc) {
+            Copy-Item -LiteralPath $gitSrc -Destination (Join-Path $env:USERPROFILE ".gitconfig") -Force -ErrorAction Stop
             Write-VdTaskLog -SH $SH -Text "Restored Git configuration." -Type "SUCCESS"
         }
 
         # Restore Cursor
-        if (Test-Path "$tempDir\Cursor_User") {
+        $curSrc = Join-Path $tempDir "Cursor_User"
+        if ((Test-Path -LiteralPath $curSrc) -and @(Get-ChildItem -LiteralPath $curSrc).Count -gt 0) {
             $cursorDest = Join-Path $env:APPDATA "Cursor\User"
-            New-Item -ItemType Directory -Path $cursorDest -Force | Out-Null
-            Copy-Item "$tempDir\Cursor_User\*" -Destination $cursorDest -Recurse -Force
+            New-Item -ItemType Directory -Path $cursorDest -Force -ErrorAction Stop | Out-Null
+            Get-ChildItem -LiteralPath $curSrc | Copy-Item -Destination $cursorDest -Recurse -Force -ErrorAction Stop
             Write-VdTaskLog -SH $SH -Text "Restored Cursor configurations." -Type "SUCCESS"
         }
 
@@ -1595,97 +1901,163 @@ function Invoke-VdConfigRestore {
         )
         foreach ($pm in $profileMap) {
             $srcFile = Join-Path $tempDir $pm.Src
-            if (Test-Path $srcFile) {
-                New-Item -ItemType Directory -Path (Split-Path $pm.Dest -Parent) -Force | Out-Null
-                Copy-Item $srcFile -Destination $pm.Dest -Force
+            if (Test-Path -LiteralPath $srcFile) {
+                New-Item -ItemType Directory -Path (Split-Path $pm.Dest -Parent) -Force -ErrorAction Stop | Out-Null
+                Copy-Item -LiteralPath $srcFile -Destination $pm.Dest -Force -ErrorAction Stop
                 Write-VdTaskLog -SH $SH -Text "Restored $($pm.Label) profile." -Type "SUCCESS"
             }
         }
 
         # Restore Windows Terminal
-        if (Test-Path "$tempDir\Terminal_settings.json") {
-            $wtDest = Join-Path $env:LOCALAPPDATA "Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState"
-            if (Test-Path $wtDest) {
-                Copy-Item "$tempDir\Terminal_settings.json" -Destination (Join-Path $wtDest "settings.json") -Force
+        $wtSrc = Join-Path $tempDir "Terminal_settings.json"
+        if (Test-Path -LiteralPath $wtSrc) {
+            $wtDest = Join-Path $localBase "Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState"
+            if (Test-Path -LiteralPath $wtDest) {
+                Copy-Item -LiteralPath $wtSrc -Destination (Join-Path $wtDest "settings.json") -Force -ErrorAction Stop
                 Write-VdTaskLog -SH $SH -Text "Restored Windows Terminal settings." -Type "SUCCESS"
             }
         }
 
         # Restore Notepad++
-        if (Test-Path "$tempDir\NotepadPlusPlus") {
+        $nppSrc = Join-Path $tempDir "NotepadPlusPlus"
+        if ((Test-Path -LiteralPath $nppSrc) -and @(Get-ChildItem -LiteralPath $nppSrc).Count -gt 0) {
             $nppDest = Join-Path $env:APPDATA "Notepad++"
-            New-Item -ItemType Directory -Path $nppDest -Force | Out-Null
-            Copy-Item "$tempDir\NotepadPlusPlus\*" -Destination $nppDest -Recurse -Force
+            New-Item -ItemType Directory -Path $nppDest -Force -ErrorAction Stop | Out-Null
+            Get-ChildItem -LiteralPath $nppSrc | Copy-Item -Destination $nppDest -Recurse -Force -ErrorAction Stop
             Write-VdTaskLog -SH $SH -Text "Restored Notepad++ settings." -Type "SUCCESS"
         }
 
         # Restore SSH Config
-        if (Test-Path "$tempDir\SSH_Config\config") {
+        $sshSrc = Join-Path $tempDir "SSH_Config\config"
+        if (Test-Path -LiteralPath $sshSrc) {
             $sshDir = Join-Path $env:USERPROFILE ".ssh"
-            New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
-            Copy-Item "$tempDir\SSH_Config\config" -Destination (Join-Path $sshDir "config") -Force
+            New-Item -ItemType Directory -Path $sshDir -Force -ErrorAction Stop | Out-Null
+            Copy-Item -LiteralPath $sshSrc -Destination (Join-Path $sshDir "config") -Force -ErrorAction Stop
             Write-VdTaskLog -SH $SH -Text "Restored SSH host configurations." -Type "SUCCESS"
         }
 
-        # Optional VS Code Extension Reinstall
+        # Optional VS Code Extension Reinstall (reject local .vsix files and check exit codes)
         $extFile = Join-Path $tempDir "vscode_extensions.txt"
-        if (Test-Path $extFile) {
+        if (Test-Path -LiteralPath $extFile) {
             $codeCmd = Get-Command code -ErrorAction SilentlyContinue
             if ($codeCmd) {
                 Write-VdTaskLog -SH $SH -Text "Reinstalling backed up VS Code extensions..." -Type "ACTION"
-                $exts = Get-Content $extFile | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+                $exts = @(Get-Content -LiteralPath $extFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
                 foreach ($ext in $exts) {
+                    if ($ext -match '\.vsix$' -or $ext -notmatch '^[A-Za-z0-9][A-Za-z0-9\-]*\.[A-Za-z0-9][A-Za-z0-9\-\.]*$') {
+                        Write-VdTaskLog -SH $SH -Text "Skipped invalid extension id: $ext" -Type "WARN"
+                        continue
+                    }
                     Write-VdTaskLog -SH $SH -Text "Installing extension: $ext" -Type "INFO"
-                    if ($ext -notmatch '^[A-Za-z0-9][\w\-]*\.[\w\-\.]+$') { Write-VdTaskLog -SH $SH -Text "Skipped invalid extension id: $ext" -Type "WARN"; continue }
-                    $null = Invoke-VdNative 'cmd.exe' @('/d', '/c', 'code', '--install-extension', $ext, '--force') 'UTF8'
+                    $r = Invoke-VdNative 'cmd.exe' @('/d', '/c', 'code', '--install-extension', $ext, '--force') 'UTF8'
+                    if ($r.ExitCode -ne 0) {
+                        Write-VdTaskLog -SH $SH -Text "Failed to install extension $ext (exit code $($r.ExitCode))" -Type "WARN"
+                    }
                 }
             }
         }
 
-        Remove-Item $tempDir -Recurse -Force -ErrorAction SilentlyContinue
         Write-VdTaskLog -SH $SH -Text "AppData Developer Restore completed successfully!" -Type "SUCCESS"
         Show-VdTaskMessage -SH $SH -Text "Developer configurations restored successfully!" -Title "Restore Complete" -Buttons "OK" -Icon "Information"
     } catch {
-        Write-VdTaskLog -SH $SH -Text "Restore failed: $($_.Exception.Message)" -Type "ERROR"
+        $safetyNote = if ($safetyDir -and (Test-Path -LiteralPath $safetyDir)) { " Previous files remain backed up at: $safetyDir" } else { "" }
+        Write-VdTaskLog -SH $SH -Text "Restore failed: $($_.Exception.Message)$safetyNote" -Type "ERROR"
+    } finally {
+        if ($tempDir -and (Test-Path -LiteralPath $tempDir)) { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
 function Invoke-VdPrimeBoost {
     param($SH)
+    $sysDrive = if ($env:SystemDrive) { "$($env:SystemDrive)\" } else { "C:\" }
+    $uiChanged = $false
     try {
         Write-VdTaskLog -SH $SH -Text "[1/6] Creating System Restore Point..." -Type "ACTION"
         try {
-            Enable-ComputerRestore -Drive "C:\" -EA SilentlyContinue
-            Checkpoint-Computer -Description "VDOWNS_PrimeBoost" -RestorePointType "MODIFY_SETTINGS" -EA SilentlyContinue
-            Write-VdTaskLog -SH $SH -Text "System Restore Point created." -Type "SUCCESS"
+            Enable-ComputerRestore -Drive $sysDrive -ErrorAction Stop
+            $rpReg = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore"
+            $seqBefore = (Get-ItemProperty -Path $rpReg -Name "LastSequenceNumber" -ErrorAction SilentlyContinue).LastSequenceNumber
+            Checkpoint-Computer -Description "VDOWNS_PrimeBoost" -RestorePointType "MODIFY_SETTINGS" -ErrorAction Stop
+            $seqAfter = (Get-ItemProperty -Path $rpReg -Name "LastSequenceNumber" -ErrorAction SilentlyContinue).LastSequenceNumber
+            if ($null -ne $seqBefore -and $seqAfter -eq $seqBefore) {
+                Write-VdTaskLog -SH $SH -Text "Restore Point skipped by Windows (a restore point was already created within the last 24 hours)." -Type "WARN"
+            } else {
+                Write-VdTaskLog -SH $SH -Text "System Restore Point created." -Type "SUCCESS"
+            }
         } catch { Write-VdTaskLog -SH $SH -Text "Restore Point skipped: $($_.Exception.Message)" -Type "WARN" }
 
         Write-VdTaskLog -SH $SH -Text "[2/6] Disabling Windows Telemetry & Advertising ID..." -Type "ACTION"
-        foreach ($k in @("HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR", "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo")) {
-            if (-not (Test-Path $k)) { New-Item -Path $k -Force -EA SilentlyContinue | Out-Null }
-        }
-        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Name "AllowTelemetry" -Value 0 -Type DWord -Force -EA SilentlyContinue
-        Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" -Name "Enabled" -Value 0 -Type DWord -Force -EA SilentlyContinue
-        Stop-Service -Name "DiagTrack" -Force -EA SilentlyContinue
-        Set-Service -Name "DiagTrack" -StartupType Disabled -EA SilentlyContinue
+        try {
+            Save-VdTweakState "Disable Telemetry" @(@{ Svc = "DiagTrack" }, @{ Reg = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection"; Name = "AllowTelemetry" })
+            Save-VdTweakState "Disable Ad ID" @(@{ Reg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo"; Name = "Enabled" })
+            foreach ($k in @("HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection", "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo")) {
+                if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force -ErrorAction Stop | Out-Null }
+            }
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection" -Name "AllowTelemetry" -Value 0 -Type DWord -Force -ErrorAction Stop
+            Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" -Name "Enabled" -Value 0 -Type DWord -Force -ErrorAction Stop
+            if (Get-Service -Name "DiagTrack" -ErrorAction SilentlyContinue) {
+                Stop-Service -Name "DiagTrack" -Force -ErrorAction Stop
+                Set-Service -Name "DiagTrack" -StartupType Disabled -ErrorAction Stop
+            }
+            Write-VdTaskLog -SH $SH -Text "Telemetry & Advertising ID disabled (snapshot saved for Revert)." -Type "SUCCESS"
+        } catch { Write-VdTaskLog -SH $SH -Text "Telemetry step partially skipped: $($_.Exception.Message)" -Type "WARN" }
 
         Write-VdTaskLog -SH $SH -Text "[3/6] Disabling Xbox GameDVR background recording..." -Type "ACTION"
-        Set-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name "GameDVR_Enabled" -Value 0 -Type DWord -Force -EA SilentlyContinue
-        Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR" -Name "AllowGameDVR" -Value 0 -Type DWord -Force -EA SilentlyContinue
+        try {
+            Save-VdTweakState "Disable Game DVR" @(
+                @{ Reg = "HKCU:\System\GameConfigStore"; Name = "GameDVR_Enabled" },
+                @{ Reg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR"; Name = "AppCaptureEnabled" },
+                @{ Reg = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR"; Name = "AllowGameDVR" }
+            )
+            foreach ($k in @("HKCU:\System\GameConfigStore", "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR", "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR")) {
+                if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force -ErrorAction Stop | Out-Null }
+            }
+            Set-ItemProperty -Path "HKCU:\System\GameConfigStore" -Name "GameDVR_Enabled" -Value 0 -Type DWord -Force -ErrorAction Stop
+            Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\GameDVR" -Name "AppCaptureEnabled" -Value 0 -Type DWord -Force -ErrorAction Stop
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows\GameDVR" -Name "AllowGameDVR" -Value 0 -Type DWord -Force -ErrorAction Stop
+            Write-VdTaskLog -SH $SH -Text "Game DVR disabled (snapshot saved for Revert)." -Type "SUCCESS"
+        } catch { Write-VdTaskLog -SH $SH -Text "Game DVR step skipped: $($_.Exception.Message)" -Type "WARN" }
 
         Write-VdTaskLog -SH $SH -Text "[4/6] Disabling SysMain Superfetch..." -Type "ACTION"
-        Stop-Service -Name "SysMain" -Force -EA SilentlyContinue
-        Set-Service -Name "SysMain" -StartupType Disabled -EA SilentlyContinue
+        try {
+            Save-VdTweakState "Disable SysMain" @(@{ Svc = "SysMain" })
+            if (Get-Service -Name "SysMain" -ErrorAction SilentlyContinue) {
+                Stop-Service -Name "SysMain" -Force -ErrorAction Stop
+                Set-Service -Name "SysMain" -StartupType Disabled -ErrorAction Stop
+            }
+            Write-VdTaskLog -SH $SH -Text "SysMain disabled (snapshot saved for Revert)." -Type "SUCCESS"
+        } catch { Write-VdTaskLog -SH $SH -Text "SysMain step skipped: $($_.Exception.Message)" -Type "WARN" }
 
         Write-VdTaskLog -SH $SH -Text "[5/6] Applying Dark Mode & Showing File Extensions..." -Type "ACTION"
-        Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "SystemUsesLightTheme" -Value 0 -Type DWord -Force -EA SilentlyContinue
-        Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -Value 0 -Type DWord -Force -EA SilentlyContinue
-        Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "HideFileExt" -Value 0 -Type DWord -Force -EA SilentlyContinue
+        try {
+            Save-VdTweakState "Dark Mode (System)" @(@{ Reg = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; Name = "SystemUsesLightTheme" })
+            Save-VdTweakState "Dark Mode (Apps)" @(@{ Reg = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"; Name = "AppsUseLightTheme" })
+            Save-VdTweakState "Show File Extensions" @(@{ Reg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"; Name = "HideFileExt" })
+            foreach ($k in @("HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize", "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced")) {
+                if (-not (Test-Path -LiteralPath $k)) { New-Item -Path $k -Force -ErrorAction Stop | Out-Null }
+            }
+            Set-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "SystemUsesLightTheme" -Value 0 -Type DWord -Force -ErrorAction Stop
+            Set-ItemProperty -Path "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize" -Name "AppsUseLightTheme" -Value 0 -Type DWord -Force -ErrorAction Stop
+            Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" -Name "HideFileExt" -Value 0 -Type DWord -Force -ErrorAction Stop
+            $uiChanged = $true
+            Write-VdTaskLog -SH $SH -Text "Dark Mode & File Extensions applied (snapshots saved for Revert)." -Type "SUCCESS"
+        } catch { Write-VdTaskLog -SH $SH -Text "UI preferences step skipped: $($_.Exception.Message)" -Type "WARN" }
 
-        Write-VdTaskLog -SH $SH -Text "[6/6] Purging Temporary File Caches..." -Type "ACTION"
-        Remove-Item "$env:TEMP\*" -Recurse -Force -EA SilentlyContinue
+        Write-VdTaskLog -SH $SH -Text "[6/6] Safely purging Temporary File Caches..." -Type "ACTION"
+        try {
+            $cleanRes = Clear-VdTempDirectory -TempPath $env:TEMP
+            Write-VdTaskLog -SH $SH -Text "Temp cleanup finished ($($cleanRes.Removed) removed, $($cleanRes.Skipped) skipped)." -Type "SUCCESS"
+        } catch { Write-VdTaskLog -SH $SH -Text "Temp cleanup skipped: $($_.Exception.Message)" -Type "WARN" }
 
-        Write-VdTaskLog -SH $SH -Text "Prime 1-Click Optimization finished. Review the log above for any skipped steps." -Type "SUCCESS"
+        if ($uiChanged) {
+            Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 600
+            if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) {
+                try { Start-Process 'explorer.exe' -ErrorAction SilentlyContinue } catch { Write-Verbose "Explorer restart skipped." }
+            }
+        }
+
+        Write-VdTaskLog -SH $SH -Text "Prime 1-Click Optimization finished. All tweak changes are reversible from System Tweaks." -Type "SUCCESS"
     } catch {
         Write-VdTaskLog -SH $SH -Text "Optimization error: $($_.Exception.Message)" -Type "ERROR"
     }
@@ -1748,201 +2120,278 @@ if ($btnTabWinget)  { $btnTabWinget.Add_Click({ Switch-AppTab "winget" }) }
 # =============================================================================
 # 7. APP CENTER
 # =============================================================================
-try {
-    $jsonPath = Join-Path $ScriptPath "apps.json"
-    if (-not (Test-Path $jsonPath)) {
-        $parentDir = Split-Path $ScriptPath -Parent
-        if ($parentDir) { $jsonPath = Join-Path $parentDir "apps.json" }
-    }
-    $jsonContent = $null
-    if (Test-Path $jsonPath) {
-        try {
-            $jsonContent = Get-Content -Path $jsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        } catch {
-            Write-AppLog "apps.json on disk is corrupted. Falling back to embedded catalog." "WARN"
-        }
-    }
-    if (-not $jsonContent) {
-        Write-AppLog "apps.json not found on disk. Initializing resilient embedded catalog (96 apps)..." "INFO"
-        $jsonContent = $script:DefaultAppsJson | ConvertFrom-Json
-        try {
-            $targetSave = Join-Path $ScriptPath "apps.json"
-            Set-Content -Path $targetSave -Value $script:DefaultAppsJson -Encoding UTF8 -Force -ErrorAction Stop
-            Write-AppLog "Restored default apps.json to: $targetSave" "SUCCESS"
-        } catch { Write-AppLog "Could not write apps.json (using the built-in catalog): $($_.Exception.Message)" "WARN" }
-    }
-    if ($jsonContent) {
-        $script:CatalogCategories = @($jsonContent.PSObject.Properties.Name)
-        $script:CategorySections = [ordered]@{}
+$script:CustomAppsFile = Join-Path $env:LOCALAPPDATA "VDOWNS\custom-apps.json"
+$script:ActiveCategory = "All"
+$script:WingetBatchBusy = $false
 
-        foreach ($categoryName in $jsonContent.PSObject.Properties.Name) {
-            # Category header
-            $catHeader = New-Object System.Windows.Controls.TextBlock
-            $catHeader.Text = $categoryName
-            $catHeader.FontSize = 16
-            $catHeader.FontWeight = "Bold"
-            $catHeader.Foreground = $accentBrush
-            $catHeader.Margin = [System.Windows.Thickness]::new(5, 20, 0, 8)
-            [void]$appContainer.Children.Add($catHeader)
-
-            $wrapPanel = New-Object System.Windows.Controls.WrapPanel
-            $apps = $jsonContent.$categoryName
-
-            foreach ($app in $apps) {
-                $card = New-Object System.Windows.Controls.Border
-                $card.CornerRadius = [System.Windows.CornerRadius]::new(8)
-                $card.Background = $surfaceBrush
-                $card.BorderBrush = $borderBrush
-                $card.BorderThickness = [System.Windows.Thickness]::new(1)
-                $card.Margin = [System.Windows.Thickness]::new(4)
-                $card.Padding = [System.Windows.Thickness]::new(12, 10, 12, 10)
-                $card.Width = 220
-                $card.Cursor = [System.Windows.Input.Cursors]::Hand
-
-                # CheckBox with name + description + URL content
-                $cb = New-Object System.Windows.Controls.CheckBox
-                $cb.Foreground = $textBrush
-                $cb.FontSize = 13
-                $cb.VerticalContentAlignment = "Top"
-
-                $cbContent = New-Object System.Windows.Controls.StackPanel
-                $nameText = New-Object System.Windows.Controls.TextBlock
-                $nameText.Text = $app.Name
-                $nameText.FontWeight = "SemiBold"
-                $nameText.FontSize = 13
-
-                $descText = New-Object System.Windows.Controls.TextBlock
-                $descText.Text = if ($app.Desc) { $app.Desc } else { $app.Id }
-                $descText.Foreground = $textDimBrush
-                $descText.FontSize = 11
-                $descText.Margin = [System.Windows.Thickness]::new(0, 2, 0, 0)
-                $descText.TextTrimming = "CharacterEllipsis"
-
-                [void]$cbContent.Children.Add($nameText)
-                [void]$cbContent.Children.Add($descText)
-
-                # Web / GitHub Link Button
-                if ($app.Url) {
-                    $urlBtn = New-Object System.Windows.Controls.Button
-                    $urlBtn.Content = "🌐 Web / GitHub"
-                    $urlBtn.Foreground = $accentBrush
-                    $urlBtn.Background = [System.Windows.Media.Brushes]::Transparent
-                    $urlBtn.BorderThickness = [System.Windows.Thickness]::new(0)
-                    $urlBtn.FontSize = 10
-                    $urlBtn.Cursor = [System.Windows.Input.Cursors]::Hand
-                    $urlBtn.HorizontalAlignment = "Left"
-                    $urlBtn.Margin = [System.Windows.Thickness]::new(0, 4, 0, 0)
-                    $urlBtn.Tag = "$($app.Url)"
-                    $urlBtn.Add_Click({
-                        # Catalog entries can be user-added: only ever open web links, never local paths/programs
-                        $u = "$($this.Tag)"
-                        if ($u -match '^https?://[^\s"]+$') { try { Start-Process -FilePath $u } catch { Write-AppLog "Could not open $u : $($_.Exception.Message)" "WARN" } }
-                        else { Write-AppLog "Blocked non-web link: $u" "WARN" }
-                    })
-                    [void]$cbContent.Children.Add($urlBtn)
-                }
-
-                $cb.Content = $cbContent
-                $card.Child = $cb
-
-                # Hover effect on card
-                $card.Add_MouseEnter({ $this.Background = $hoverBrush })
-                $card.Add_MouseLeave({ $this.Background = $surfaceBrush })
-
-                # Selection border highlight (the checkbox is the card's direct child)
-                $cb.Add_Checked({ $this.Parent.BorderBrush = $accentBrush })
-                $cb.Add_Unchecked({ $this.Parent.BorderBrush = $borderBrush })
-
-                [void]$wrapPanel.Children.Add($card)
-                [void]$script:InstallList.Add(@{Check=$cb; Id=$app.Id; Name=$app.Name; Card=$card; WrapPanel=$wrapPanel; Category=$categoryName})
-            }
-            [void]$appContainer.Children.Add($wrapPanel)
-            $script:CategorySections[$categoryName] = @{ Header = $catHeader; Panel = $wrapPanel }
-        }
-    } else {
-        Write-AppLog "apps.json not found at: $jsonPath" "ERROR"
-    }
-} catch {
-    Write-AppLog "Failed to load apps.json: $($_.Exception.Message)" "ERROR"
+function Update-AppSelectionState {
+    $count = @($script:InstallList | Where-Object { $_.Check.IsChecked -eq $true }).Count
+    $suffix = if ($count -gt 0) { " ($count)" } else { "" }
+    if ($btnInstall) { $btnInstall.Content = "Install Selected$suffix" }
+    if ($btnUninstall) { $btnUninstall.Content = "Uninstall Selected$suffix" }
 }
 
-# Select All / Deselect All for App Center
-if ($btnAppSelectAll) { $btnAppSelectAll.Add_Click({ foreach ($item in $script:InstallList) { if ($item.Card.Visibility -ne "Collapsed") { $item.Check.IsChecked = $true } } }) }
-if ($btnAppDeselectAll) { $btnAppDeselectAll.Add_Click({ foreach ($item in $script:InstallList) { $item.Check.IsChecked = $false } }) }
-
-# Search + category filter: a card is shown when it matches both; empty sections are hidden
-$script:ActiveCategory = "All"
 function Update-AppFilter {
-    $query = if ($searchBox) { $searchBox.Text.Trim().ToLower() } else { "" }
+    $query = if ($searchBox) { $searchBox.Text.Trim().ToLowerInvariant() } else { "" }
+    $catVisible = @{}
     foreach ($item in $script:InstallList) {
         $inCategory = ($script:ActiveCategory -eq "All") -or ($item.Category -eq $script:ActiveCategory)
-        $hit = ($query.Length -eq 0) -or $item.Name.ToLower().Contains($query) -or "$($item.Id)".ToLower().Contains($query)
-        $item.Card.Visibility = if ($inCategory -and $hit) { "Visible" } else { "Collapsed" }
+        $descStr = if ($item.Desc) { "$($item.Desc)".ToLowerInvariant() } else { "" }
+        $hit = ($query.Length -eq 0) -or $item.Name.ToLowerInvariant().Contains($query) -or "$($item.Id)".ToLowerInvariant().Contains($query) -or $descStr.Contains($query)
+        $vis = if ($inCategory -and $hit) { "Visible" } else { "Collapsed" }
+        $item.Card.Visibility = $vis
+        if ($vis -eq "Visible") { $catVisible[$item.Category] = $true }
     }
     if ($script:CategorySections) {
         foreach ($name in $script:CategorySections.Keys) {
             $sec = $script:CategorySections[$name]
-            $any = @($script:InstallList | Where-Object { $_.Category -eq $name -and $_.Card.Visibility -eq "Visible" }).Count -gt 0
-            $vis = if ($any) { "Visible" } else { "Collapsed" }
+            $vis = if ($catVisible.ContainsKey($name)) { "Visible" } else { "Collapsed" }
             $sec.Header.Visibility = $vis
             $sec.Panel.Visibility = $vis
         }
     }
 }
 
-$searchBox.Add_TextChanged({
-    $searchPlaceholder.Visibility = if ($searchBox.Text.Length -gt 0) { "Collapsed" } else { "Visible" }
-    Update-AppFilter
-})
+function Initialize-AppCatalog {
+    if ($appContainer) { $appContainer.Children.Clear() }
+    $script:InstallList.Clear()
+    $chipPanel = Get-UIElement "filterChipsPanel"
+    if ($chipPanel) { $chipPanel.Children.Clear() }
 
-$chipPanel = Get-UIElement "filterChipsPanel"
-if ($chipPanel -and $script:CategorySections) {
-    $chipStyle = try { $window.FindResource("SubTabBtn") } catch { $null }
-    foreach ($chipName in @("All") + @($script:CategorySections.Keys)) {
-        $chip = New-Object System.Windows.Controls.Button
-        $chip.Content = if ($chipName -eq "All") { "All ($($script:InstallList.Count))" } else { "$chipName ($(@($script:InstallList | Where-Object { $_.Category -eq $chipName }).Count))" }
-        if ($chipStyle) { $chip.Style = $chipStyle }
-        # Tag drives the "Active" highlight in SubTabBtn; the category name rides in the Uid
-        $chip.Uid = $chipName
-        if ($chipName -eq "All") { $chip.Tag = "Active" }
-        $chip.Add_Click({
-            $script:ActiveCategory = $this.Uid
-            foreach ($c in (Get-UIElement "filterChipsPanel").Children) { $c.Tag = if ($c.Uid -eq $script:ActiveCategory) { "Active" } else { $null } }
-            Update-AppFilter
-        })
-        [void]$chipPanel.Children.Add($chip)
+    try {
+        $jsonPath = Join-Path $ScriptPath "apps.json"
+        if (-not (Test-Path -LiteralPath $jsonPath)) {
+            $parentDir = Split-Path $ScriptPath -Parent
+            if ($parentDir) { $jsonPath = Join-Path $parentDir "apps.json" }
+        }
+        $jsonContent = $null
+        $diskCorrupt = $false
+        if (Test-Path -LiteralPath $jsonPath) {
+            try {
+                $jsonContent = Get-Content -LiteralPath $jsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            } catch {
+                $diskCorrupt = $true
+                $bakPath = "$jsonPath.corrupt.$(Get-Date -Format 'yyyyMMdd_HHmmss').bak"
+                try {
+                    Copy-Item -LiteralPath $jsonPath -Destination $bakPath -Force -ErrorAction Stop
+                    Write-AppLog "apps.json on disk is corrupted; preserved backup at $bakPath and loaded built-in catalog." "WARN"
+                } catch {
+                    Write-AppLog "apps.json on disk is corrupted (backup failed: $($_.Exception.Message)); loaded built-in catalog without overwriting disk file." "WARN"
+                }
+            }
+        }
+        if (-not $jsonContent) {
+            $jsonContent = $script:DefaultAppsJson | ConvertFrom-Json
+            if (-not $diskCorrupt) {
+                Write-AppLog "apps.json not found on disk. Initializing embedded catalog..." "INFO"
+                try {
+                    $targetSave = Join-Path $ScriptPath "apps.json"
+                    Set-Content -LiteralPath $targetSave -Value $script:DefaultAppsJson -Encoding UTF8 -Force -ErrorAction Stop
+                    Write-AppLog "Restored default apps.json to: $targetSave" "SUCCESS"
+                } catch { Write-AppLog "Could not write apps.json (using the built-in catalog): $($_.Exception.Message)" "WARN" }
+            }
+        }
+
+        # Merge user custom apps stored outside the app folder so upgrades never wipe them
+        if (Test-Path -LiteralPath $script:CustomAppsFile) {
+            try {
+                $customJson = Get-Content -LiteralPath $script:CustomAppsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                foreach ($cCat in $customJson.PSObject.Properties.Name) {
+                    $entries = @($customJson.$cCat)
+                    if ($jsonContent.PSObject.Properties.Name -contains $cCat) {
+                        $existingIds = @($jsonContent.$cCat | ForEach-Object { "$($_.Id)".ToLowerInvariant() })
+                        $toAdd = @($entries | Where-Object { $existingIds -notcontains "$($_.Id)".ToLowerInvariant() })
+                        if ($toAdd.Count -gt 0) { $jsonContent.$cCat = @($jsonContent.$cCat) + $toAdd }
+                    } else {
+                        $jsonContent | Add-Member -MemberType NoteProperty -Name $cCat -Value $entries
+                    }
+                }
+            } catch {
+                Write-AppLog "Could not load custom apps from $($script:CustomAppsFile): $($_.Exception.Message)" "WARN"
+            }
+        }
+
+        if ($jsonContent) {
+            $script:CatalogCategories = @($jsonContent.PSObject.Properties.Name)
+            $script:CategorySections = [ordered]@{}
+
+            foreach ($categoryName in $jsonContent.PSObject.Properties.Name) {
+                $catHeader = New-Object System.Windows.Controls.TextBlock
+                $catHeader.Text = $categoryName
+                $catHeader.FontSize = 16
+                $catHeader.FontWeight = "Bold"
+                $catHeader.Foreground = $accentBrush
+                $catHeader.Margin = [System.Windows.Thickness]::new(5, 20, 0, 8)
+                [void]$appContainer.Children.Add($catHeader)
+
+                $wrapPanel = New-Object System.Windows.Controls.WrapPanel
+                $apps = @($jsonContent.$categoryName)
+
+                foreach ($app in $apps) {
+                    $appId = "$($app.Id)".Trim()
+                    if (-not (Test-VdWingetPackageId $appId)) {
+                        Write-AppLog "Skipped catalog entry '$($app.Name)' with invalid Winget ID '$appId'." "WARN"
+                        continue
+                    }
+
+                    $card = New-Object System.Windows.Controls.Border
+                    $card.CornerRadius = [System.Windows.CornerRadius]::new(8)
+                    $card.Background = $surfaceBrush
+                    $card.BorderBrush = $borderBrush
+                    $card.BorderThickness = [System.Windows.Thickness]::new(1)
+                    $card.Margin = [System.Windows.Thickness]::new(4)
+                    $card.Padding = [System.Windows.Thickness]::new(12, 10, 12, 10)
+                    $card.Width = 220
+                    $card.Cursor = [System.Windows.Input.Cursors]::Hand
+
+                    $cb = New-Object System.Windows.Controls.CheckBox
+                    $cb.Foreground = $textBrush
+                    $cb.FontSize = 13
+                    $cb.VerticalContentAlignment = "Top"
+
+                    $cbContent = New-Object System.Windows.Controls.StackPanel
+                    $nameText = New-Object System.Windows.Controls.TextBlock
+                    $nameText.Text = $app.Name
+                    $nameText.FontWeight = "SemiBold"
+                    $nameText.FontSize = 13
+
+                    $descVal = if ($app.Desc) { "$($app.Desc)" } else { $appId }
+                    $descText = New-Object System.Windows.Controls.TextBlock
+                    $descText.Text = $descVal
+                    $descText.ToolTip = "$($app.Name) ($appId)`n$descVal"
+                    $descText.Foreground = $textDimBrush
+                    $descText.FontSize = 11
+                    $descText.Margin = [System.Windows.Thickness]::new(0, 2, 0, 0)
+                    $descText.TextTrimming = "CharacterEllipsis"
+
+                    [void]$cbContent.Children.Add($nameText)
+                    [void]$cbContent.Children.Add($descText)
+
+                    if ($app.Url) {
+                        $urlBtn = New-Object System.Windows.Controls.Button
+                        $urlBtn.Content = "🌐 Web / GitHub"
+                        $urlBtn.Foreground = $accentBrush
+                        $urlBtn.Background = [System.Windows.Media.Brushes]::Transparent
+                        $urlBtn.BorderThickness = [System.Windows.Thickness]::new(0)
+                        $urlBtn.FontSize = 10
+                        $urlBtn.Cursor = [System.Windows.Input.Cursors]::Hand
+                        $urlBtn.HorizontalAlignment = "Left"
+                        $urlBtn.Margin = [System.Windows.Thickness]::new(0, 4, 0, 0)
+                        $urlBtn.Tag = "$($app.Url)"
+                        $urlBtn.Add_Click({
+                            $u = "$($this.Tag)"
+                            if (Test-VdHttpUrl $u) { try { Start-Process -FilePath $u } catch { Write-AppLog "Could not open $u : $($_.Exception.Message)" "WARN" } }
+                            else { Write-AppLog "Blocked non-web link: $u" "WARN" }
+                        })
+                        [void]$cbContent.Children.Add($urlBtn)
+                    }
+
+                    $cb.Content = $cbContent
+                    $card.Child = $cb
+
+                    $card.Add_MouseEnter({ $this.Background = $hoverBrush })
+                    $card.Add_MouseLeave({ $this.Background = $surfaceBrush })
+
+                    $cb.Add_Checked({ $this.Parent.BorderBrush = $accentBrush; Update-AppSelectionState })
+                    $cb.Add_Unchecked({ $this.Parent.BorderBrush = $borderBrush; Update-AppSelectionState })
+
+                    $appSource = if ($app.PSObject.Properties.Name -contains 'Source' -and $app.Source) { "$($app.Source)" } else { "" }
+                    [void]$wrapPanel.Children.Add($card)
+                    [void]$script:InstallList.Add(@{
+                        Check = $cb; Id = $appId; Name = "$($app.Name)"; Desc = $descVal; Source = $appSource
+                        Card = $card; WrapPanel = $wrapPanel; Category = $categoryName
+                    })
+                }
+                [void]$appContainer.Children.Add($wrapPanel)
+                $script:CategorySections[$categoryName] = @{ Header = $catHeader; Panel = $wrapPanel }
+            }
+        } else {
+            Write-AppLog "apps.json not found at: $jsonPath" "ERROR"
+        }
+    } catch {
+        Write-AppLog "Failed to load apps.json: $($_.Exception.Message)" "ERROR"
     }
+
+    # Dynamic catalog counts in tab header, placeholder and filter chips
+    $totalApps = $script:InstallList.Count
+    if ($btnTabCurated) { $btnTabCurated.Content = "📦 Curated Catalog ($totalApps Apps)" }
+    if ($searchPlaceholder) { $searchPlaceholder.Text = "  🔍  Search $totalApps software packages by name, keyword, or Winget ID..." }
+
+    if ($chipPanel -and $script:CategorySections) {
+        $chipStyle = try { $window.FindResource("SubTabBtn") } catch { $null }
+        foreach ($chipName in @("All") + @($script:CategorySections.Keys)) {
+            $chip = New-Object System.Windows.Controls.Button
+            $chip.Content = if ($chipName -eq "All") { "All ($totalApps)" } else { "$chipName ($(@($script:InstallList | Where-Object { $_.Category -eq $chipName }).Count))" }
+            if ($chipStyle) { $chip.Style = $chipStyle }
+            $chip.Uid = $chipName
+            if ($chipName -eq $script:ActiveCategory) { $chip.Tag = "Active" }
+            $chip.Add_Click({
+                $script:ActiveCategory = $this.Uid
+                foreach ($c in (Get-UIElement "filterChipsPanel").Children) { $c.Tag = if ($c.Uid -eq $script:ActiveCategory) { "Active" } else { $null } }
+                Update-AppFilter
+            })
+            [void]$chipPanel.Children.Add($chip)
+        }
+    }
+    Update-AppFilter
+    Update-AppSelectionState
+}
+
+Initialize-AppCatalog
+
+# Select All / Deselect All for App Center
+if ($btnAppSelectAll) { $btnAppSelectAll.Add_Click({ foreach ($item in $script:InstallList) { if ($item.Card.Visibility -ne "Collapsed") { $item.Check.IsChecked = $true } }; Update-AppSelectionState }) }
+if ($btnAppDeselectAll) { $btnAppDeselectAll.Add_Click({ foreach ($item in $script:InstallList) { $item.Check.IsChecked = $false }; Update-AppSelectionState }) }
+
+if ($searchBox) {
+    $searchBox.Add_TextChanged({
+        if ($searchPlaceholder) {
+            $searchPlaceholder.Visibility = if ($searchBox.Text.Length -gt 0) { "Collapsed" } else { "Visible" }
+        }
+        Update-AppFilter
+    })
 }
 
 # INSTALL / UNINSTALL selected catalog apps (background task)
 function Start-AppBatch {
     param([ValidateSet('install', 'uninstall')][string]$Action)
+    if ($script:WingetBatchBusy) {
+        [System.Windows.MessageBox]::Show("Another Winget operation is already running. Wait for it to finish.", "Busy", "OK", "Information")
+        return
+    }
     if (-not (Test-WingetAvailable)) { return }
-    $selected = @($script:InstallList | Where-Object { $_.Check.IsChecked -eq $true -and $_.Id -ne "" })
+    $selected = @($script:InstallList | Where-Object { $_.Check.IsChecked -eq $true -and -not [string]::IsNullOrWhiteSpace($_.Id) })
     if ($selected.Count -eq 0) {
         [System.Windows.MessageBox]::Show("No applications selected.", "Info", "OK", "Information")
         return
     }
     if ($Action -eq 'uninstall') {
-        $result = [System.Windows.MessageBox]::Show("Selected apps will be REMOVED. Continue?", "Confirm Uninstall", "YesNo", "Warning")
+        $preview = @($selected | Select-Object -First 12 | ForEach-Object { " - $($_.Name) ($($_.Id))" })
+        $more = if ($selected.Count -gt 12) { "`n ... and $($selected.Count - 12) more" } else { "" }
+        $hiddenCount = @($selected | Where-Object { $_.Card.Visibility -eq "Collapsed" }).Count
+        $hiddenNote = if ($hiddenCount -gt 0) { "`n(Includes $hiddenCount app(s) currently hidden by category/search filter.)" } else { "" }
+        $msg = "The following $($selected.Count) app(s) will be REMOVED:`n$($preview -join "`n")$more$hiddenNote`n`nContinue?"
+        $result = [System.Windows.MessageBox]::Show($msg, "Confirm Uninstall", "YesNo", "Warning")
         if ($result -ne [System.Windows.MessageBoxResult]::Yes) { return }
     }
 
-    $btnInstall.IsEnabled = $false
-    $btnUninstall.IsEnabled = $false
+    $script:WingetBatchBusy = $true
+    if ($btnInstall) { $btnInstall.IsEnabled = $false }
+    if ($btnUninstall) { $btnUninstall.IsEnabled = $false }
     $panel = Get-UIElement "progressPanel"; if ($panel) { $panel.Visibility = "Visible" }
     $bar = Get-UIElement "progressBar"; if ($bar) { $bar.Value = 0 }
 
-    $apps = @(foreach ($s in $selected) { @{ Id = $s.Id; Name = $s.Name } })
+    $apps = @(foreach ($s in $selected) { @{ Id = $s.Id; Name = $s.Name; Source = $s.Source } })
     $ctx = New-VdTaskContext -ProgressBar $bar -ProgressText (Get-UIElement "progressText")
     Start-VdTask 'Invoke-VdWingetBatch' @{ Apps = $apps; Action = $Action; SH = $ctx } -OnComplete {
-        $btnInstall.IsEnabled = $true
-        $btnUninstall.IsEnabled = $true
+        $script:WingetBatchBusy = $false
+        if ($btnInstall) { $btnInstall.IsEnabled = $true }
+        if ($btnUninstall) { $btnUninstall.IsEnabled = $true }
     }
     Write-AppLog "$(if ($Action -eq 'install') { 'Installation' } else { 'Uninstallation' }) started for $($apps.Count) apps..." "ACTION"
 }
 
-if ($btnInstall) { $btnInstall.Add_Click({ Start-AppBatch 'install' }) }
+if ($btnInstall)   { $btnInstall.Add_Click({ Start-AppBatch 'install' }) }
 if ($btnUninstall) { $btnUninstall.Add_Click({ Start-AppBatch 'uninstall' }) }
 # =============================================================================
 # 8. WINGET MANAGER MODULE
@@ -2499,35 +2948,37 @@ if ($btnDeepClean) { $btnDeepClean.Add_Click({
 # =============================================================================
 # 11. DEBLOATER
 # =============================================================================
+# Use exact package names or publisher-qualified patterns to avoid matching unrelated third-party MSIX apps.
 $bloatItems = [ordered]@{
-    "News, Weather & Money" = @(@("*BingNews*","*BingWeather*","*BingFinance*"), "Removes Bing News, Weather, and Money apps", $true)
-    "Microsoft Solitaire"   = @(@("*MicrosoftSolitaireCollection*"), "Removes the pre-installed Solitaire game", $true)
-    "Get Help & Tips"       = @(@("*GetHelp*","*Getstarted*"), "Removes Get Help and Tips bloatware", $true)
-    "Feedback Hub"          = @(@("*WindowsFeedbackHub*"), "Removes the Feedback/Telemetry Hub", $true)
-    "Cortana"               = @(@("*Cortana*"), "Removes the legacy Cortana assistant", $true)
-    "People App"            = @(@("*Microsoft.People*"), "Removes People/Contacts integration", $false)
-    "Groove Music"          = @(@("*ZuneMusic*"), "Removes legacy Groove Music player", $false)
-    "Movies & TV"           = @(@("*ZuneVideo*"), "Removes Movies and TV app", $false)
-    "Disney+"               = @(@("*Disney*"), "Removes pre-provisioned Disney+ app", $false)
-    "3D Viewer & Paint 3D"  = @(@("*Microsoft3DViewer*","*MSPaint*"), "Removes 3D Viewer and Paint 3D", $false)
-    "Office Hub"            = @(@("*MicrosoftOfficeHub*"), "Removes My Office promotional app", $false)
-    "OneNote"               = @(@("*Office.OneNote*"), "Removes UWP OneNote app", $false)
-    "Skype"                 = @(@("*SkypeApp*"), "Removes consumer Skype", $false)
-    "Teams (Personal)"      = @(@("*Teams*"), "Removes personal Microsoft Teams", $false)
-    "Sticky Notes"          = @(@("*MicrosoftStickyNotes*"), "Removes Sticky Notes widget", $false)
-    "Voice Recorder"        = @(@("*WindowsSoundRecorder*"), "Removes Voice Recorder", $false)
-    "Calculator"            = @(@("*WindowsCalculator*"), "Removes Calculator (caution!)", $false)
-    "Windows Camera"        = @(@("*WindowsCamera*"), "Removes default Camera app", $false)
-    "Alarms & Clock"        = @(@("*WindowsAlarms*"), "Removes Alarms and Timer app", $false)
-    "Windows Maps"          = @(@("*WindowsMaps*"), "Removes offline Maps", $false)
-    "To-Do"                 = @(@("*Todos*"), "Removes Microsoft To-Do", $false)
-    "Mail & Calendar"       = @(@("*windowscommunicationsapps*"), "Removes Mail and Calendar", $false)
-    "Xbox Game Bar"         = @(@("*XboxGamingOverlay*","*XboxGameOverlay*"), "Removes Win+G Game Bar", $false)
-    "Xbox App & Identity"   = @(@("*XboxApp*","*XboxIdentityProvider*"), "Removes Xbox App", $false)
-    "Your Phone"            = @(@("*YourPhone*","*PhoneLink*"), "Removes Phone Link", $false)
-    "Mixed Reality"         = @(@("*MixedReality.Portal*"), "Removes VR/MR Portal", $false)
-    "Quick Assist"          = @(@("*QuickAssist*"), "Removes remote support tool", $false)
-    "Wallet / Pay"          = @(@("*Wallet*"), "Removes Microsoft Pay/Wallet", $false)
+    "News, Weather & Money"      = @(@("Microsoft.BingNews","Microsoft.BingWeather","Microsoft.BingFinance"), "Removes Bing News, Weather, and Money apps", $true)
+    "Microsoft Solitaire"        = @(@("Microsoft.MicrosoftSolitaireCollection"), "Removes the pre-installed Solitaire game", $true)
+    "Get Help & Tips"            = @(@("Microsoft.GetHelp","Microsoft.Getstarted"), "Removes Get Help and Tips (Warning: Win11 built-in troubleshooters rely on Get Help)", $false)
+    "Feedback Hub"               = @(@("Microsoft.WindowsFeedbackHub"), "Removes the Feedback/Telemetry Hub", $true)
+    "Cortana"                    = @(@("Microsoft.549981C3F5F10"), "Removes the standalone Cortana app (Win10 2004+ / Win11)", $true)
+    "People App"                 = @(@("Microsoft.People"), "Removes People/Contacts integration", $false)
+    "Media Player / Groove"      = @(@("Microsoft.ZuneMusic"), "Removes Media Player (Win11) / legacy Groove Music (Win10)", $false)
+    "Movies & TV"                = @(@("Microsoft.ZuneVideo"), "Removes Movies and TV app", $false)
+    "Disney+"                    = @(@("Disney.37853FC22B2CE"), "Removes pre-provisioned Disney+ Store app", $false)
+    "3D Viewer & Paint 3D"       = @(@("Microsoft.Microsoft3DViewer","Microsoft.MSPaint"), "Removes 3D Viewer and Paint 3D", $false)
+    "Office Hub"                 = @(@("Microsoft.MicrosoftOfficeHub"), "Removes My Office promotional app", $false)
+    "OneNote"                    = @(@("Microsoft.Office.OneNote"), "Removes UWP OneNote app", $false)
+    "Skype"                      = @(@("Microsoft.SkypeApp"), "Removes consumer Skype", $false)
+    "Teams (Personal / Chat)"    = @(@("MicrosoftTeams"), "Removes legacy personal Win11 Chat (keeps work/school MSTeams)", $false)
+    "Sticky Notes"               = @(@("Microsoft.MicrosoftStickyNotes"), "Removes Sticky Notes widget", $false)
+    "Voice Recorder"             = @(@("Microsoft.WindowsSoundRecorder"), "Removes Voice Recorder", $false)
+    "Calculator"                 = @(@("Microsoft.WindowsCalculator"), "Removes Calculator (caution!)", $false)
+    "Windows Camera"             = @(@("Microsoft.WindowsCamera"), "Removes default Camera app", $false)
+    "Alarms & Clock"             = @(@("Microsoft.WindowsAlarms"), "Removes Alarms and Timer app", $false)
+    "Windows Maps"               = @(@("Microsoft.WindowsMaps"), "Removes offline Maps", $false)
+    "To-Do"                      = @(@("Microsoft.Todos"), "Removes Microsoft To-Do", $false)
+    "Mail, Calendar & Outlook"   = @(@("microsoft.windowscommunicationsapps","Microsoft.OutlookForWindows"), "Removes legacy Mail/Calendar and new Outlook for Windows", $false)
+    "Xbox Game Bar"              = @(@("Microsoft.XboxGamingOverlay","Microsoft.XboxGameOverlay"), "Removes Win+G Game Bar (disable Game DVR too to avoid ms-gamingoverlay prompts)", $false)
+    "Xbox App"                   = @(@("Microsoft.XboxApp","Microsoft.GamingApp"), "Removes legacy Xbox Companion and modern Xbox app", $false)
+    "Xbox Identity Provider"     = @(@("Microsoft.XboxIdentityProvider"), "Caution: breaks sign-in for Game Pass, Minecraft, and Store games", $false)
+    "Your Phone / Phone Link"    = @(@("Microsoft.YourPhone","Microsoft.PhoneLink"), "Removes Phone Link", $false)
+    "Mixed Reality"              = @(@("Microsoft.MixedReality.Portal"), "Removes VR/MR Portal", $false)
+    "Quick Assist"               = @(@("MicrosoftCorporationII.QuickAssist"), "Removes remote support tool", $false)
+    "Wallet / Pay"               = @(@("Microsoft.Wallet"), "Removes Microsoft Pay/Wallet", $false)
 }
 
 foreach ($k in $bloatItems.Keys) {
@@ -2581,7 +3032,7 @@ if ($btnRemoveBloat) { $btnRemoveBloat.Add_Click({
         [System.Windows.MessageBox]::Show("No items selected.", "Info", "OK", "Information"); return
     }
     $result = [System.Windows.MessageBox]::Show(
-        "Selected apps will be PERMANENTLY removed from your user profile.`nSome system apps cannot be easily restored without PowerShell.`n`nAre you sure?",
+        "Selected apps ($($selected.Count)) will be PERMANENTLY removed from your user profile.`nSome system apps cannot be easily restored without PowerShell or Microsoft Store.`n`nAre you sure?",
         "Confirm Debloat", "YesNo", "Warning")
     if ($result -ne [System.Windows.MessageBoxResult]::Yes) { return }
 
@@ -2600,12 +3051,15 @@ if ($btnRemoveBloat) { $btnRemoveBloat.Add_Click({
         param($result)
         $totalRemoved = @($result) | Select-Object -Last 1
         $window.Cursor = [System.Windows.Input.Cursors]::Arrow
-        $btnRemoveBloat.IsEnabled = $true
+        if ($btnRemoveBloat) { $btnRemoveBloat.IsEnabled = $true }
+        if ($null -eq $totalRemoved) {
+            Write-AppLog "Debloat task did not return a count (check errors above)." "ERROR"
+            return
+        }
         Write-AppLog "Debloat sequence completed ($totalRemoved packages removed)!" "SUCCESS"
         [System.Windows.MessageBox]::Show("Cleanup operation complete! Total removed: $totalRemoved packages.", "Done", "OK", "Information")
     }
 }) }
-
 # =============================================================================
 # 12. UPDATE & REPAIR CENTER
 # =============================================================================
@@ -2618,24 +3072,42 @@ if ($btnUpdateApps) {
 
 # PSWindowsUpdate: pinned version, Authenticode-verified before import (runs in the child powershell.exe)
 $script:PSWUBootstrap = @'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $ErrorActionPreference = "Stop"
 $ver = [version]"2.2.1.5"
-$mod = Get-Module -ListAvailable -Name PSWindowsUpdate | Where-Object { $_.Version -eq $ver } | Select-Object -First 1
-if (-not $mod) {
-    Write-Host "Installing PSWindowsUpdate $ver from the PowerShell Gallery..."
-    Install-Module -Name PSWindowsUpdate -RequiredVersion $ver -Scope AllUsers -Force -AllowClobber
-    $mod = Get-Module -ListAvailable -Name PSWindowsUpdate | Where-Object { $_.Version -eq $ver } | Select-Object -First 1
+$expectedDir = Join-Path $env:ProgramFiles "WindowsPowerShell\Modules\PSWindowsUpdate\$ver"
+
+function Get-PinnedPSWUModule {
+    if (-not (Test-Path -LiteralPath $expectedDir)) { return $null }
+    $psd1 = Join-Path $expectedDir "PSWindowsUpdate.psd1"
+    if (-not (Test-Path -LiteralPath $psd1)) { return $null }
+    return [pscustomobject]@{ ModuleBase = $expectedDir; Path = $psd1 }
 }
-if (-not $mod) { throw "PSWindowsUpdate $ver could not be installed." }
-foreach ($f in @("PSWindowsUpdate.psd1", "PSWindowsUpdate.psm1", "PSWindowsUpdate.dll")) {
-    $sig = Get-AuthenticodeSignature -FilePath (Join-Path $mod.ModuleBase $f)
+
+$mod = Get-PinnedPSWUModule
+if (-not $mod) {
+    $nuget = Get-PackageProvider -Name NuGet -ListAvailable -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [version]'2.8.5.201' } | Select-Object -First 1
+    if (-not $nuget) {
+        Write-Host "Bootstrapping NuGet package provider..."
+        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Scope AllUsers -Force | Out-Null
+    }
+    Write-Host "Installing PSWindowsUpdate $ver from the PowerShell Gallery..."
+    Install-Module -Name PSWindowsUpdate -RequiredVersion $ver -Repository PSGallery -Scope AllUsers -Force -AllowClobber
+    $mod = Get-PinnedPSWUModule
+}
+if (-not $mod) { throw "PSWindowsUpdate $ver could not be installed into $expectedDir." }
+
+# Verify Authenticode signature on every executable/script/format/type file in the module directory
+$toVerify = @(Get-ChildItem -LiteralPath $mod.ModuleBase -Recurse -File | Where-Object { $_.Extension -in @('.psd1', '.psm1', '.ps1', '.ps1xml', '.dll') })
+if ($toVerify.Count -lt 3) { throw "PSWindowsUpdate installation at $($mod.ModuleBase) is incomplete." }
+foreach ($f in $toVerify) {
+    $sig = Get-AuthenticodeSignature -FilePath $f.FullName
     if ($sig.Status -ne "Valid" -or $sig.SignerCertificate.Subject -notmatch "Michal Gajda") {
-        throw "PSWindowsUpdate signature check failed on $f ($($sig.Status)). Aborting without loading the module."
+        throw "PSWindowsUpdate signature check failed on $($f.Name) ($($sig.Status)). Aborting without loading the module."
     }
 }
 Import-Module $mod.Path -Force
-Write-Host "PSWindowsUpdate $ver loaded (signature verified)."
+Write-Host "PSWindowsUpdate $ver loaded (signature verified across $($toVerify.Count) files)."
 '@
 
 if ($btnUpdateWindows) {
@@ -3166,8 +3638,60 @@ if ($best) { Write-Output "Fastest resolver from this network: $($best.Name)" }
 # 13D. STARTUP PROGRAMS OPTIMIZER
 # =============================================================================
 $script:StartupItemsList = [System.Collections.ArrayList]::new()
-$script:StartupStoreV2 = "HKCU:\Software\VDOWNS\DisabledStartupV2"
+$script:StartupStoreUserV2 = "HKCU:\Software\VDOWNS\DisabledStartupV2"
+$script:StartupStoreMachineV2 = "HKLM:\Software\VDOWNS\DisabledStartupV2"
 $script:StartupStoreLegacy = "HKCU:\Software\VDOWNS\DisabledStartup"
+$script:StartupRunSources = @(
+    @{ Label = "HKCU";        Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run";             Approved = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";   Store = $script:StartupStoreUserV2 },
+    @{ Label = "HKLM";        Path = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run";             Approved = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";   Store = $script:StartupStoreMachineV2 },
+    @{ Label = "HKLM 32-bit"; Path = "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"; Approved = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run32"; Store = $script:StartupStoreMachineV2 }
+)
+$script:StartupAllowedPaths = @($script:StartupRunSources | ForEach-Object { $_.Path })
+
+function Open-VdRegistryKey {
+    param([string]$Path, [bool]$Writable = $false, [bool]$Create = $false)
+    if ($Path -match '^(HKCU|HKLM):\\(.+)$') {
+        $hive = if ($Matches[1] -eq 'HKCU') { [Microsoft.Win32.Registry]::CurrentUser } else { [Microsoft.Win32.Registry]::LocalMachine }
+        $sub = $Matches[2]
+        if ($Create) { return $hive.CreateSubKey($sub) }
+        return $hive.OpenSubKey($sub, $Writable)
+    }
+    throw "Unsupported registry path: $Path"
+}
+
+function Set-VdRegistryValue {
+    param([string]$Path, [string]$Name, $Value, [string]$Kind = 'String')
+    $regKind = [Microsoft.Win32.RegistryValueKind]::String
+    try { $regKind = [Microsoft.Win32.RegistryValueKind]$Kind } catch { $regKind = [Microsoft.Win32.RegistryValueKind]::String }
+    if ($regKind -eq [Microsoft.Win32.RegistryValueKind]::None -or $regKind -eq [Microsoft.Win32.RegistryValueKind]::Unknown) {
+        $regKind = [Microsoft.Win32.RegistryValueKind]::String
+    }
+    $k = Open-VdRegistryKey -Path $Path -Writable $true -Create $true
+    try { $k.SetValue($Name, $Value, $regKind) } finally { if ($k) { $k.Dispose() } }
+}
+
+function Remove-VdRegistryValue {
+    param([string]$Path, [string]$Name)
+    $k = Open-VdRegistryKey -Path $Path -Writable $true
+    if (-not $k) { return }
+    try { $k.DeleteValue($Name, $true) } finally { $k.Dispose() }
+}
+
+function Test-VdStartupApprovedDisabled {
+    param([string]$ApprovedPath, [string]$EntryName)
+    if ([string]::IsNullOrWhiteSpace($ApprovedPath) -or [string]::IsNullOrWhiteSpace($EntryName)) { return $false }
+    try {
+        $k = Open-VdRegistryKey -Path $ApprovedPath -Writable $false
+        if (-not $k) { return $false }
+        try {
+            $bytes = $k.GetValue($EntryName, $null)
+            if ($bytes -is [byte[]] -and $bytes.Length -ge 1) {
+                return (($bytes[0] -band 1) -eq 1)
+            }
+        } finally { $k.Dispose() }
+    } catch { Write-Verbose "StartupApproved read skipped: $($_.Exception.Message)" }
+    return $false
+}
 
 function Update-StartupList {
     if (-not $startupContainer) { return }
@@ -3175,111 +3699,154 @@ function Update-StartupList {
     $script:StartupItemsList.Clear()
     Write-AppLog "Scanning Windows startup entries..." "INFO"
 
-    $runSources = @(
-        @{ Label = "HKCU";       Path = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" },
-        @{ Label = "HKLM";       Path = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run" },
-        @{ Label = "HKLM 32-bit"; Path = "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run" }
-    )
     $entries = [System.Collections.ArrayList]::new()
 
-    # Active entries: keep the raw (unexpanded) data and its registry type
-    foreach ($src in $runSources) {
-        if (-not (Test-Path $src.Path)) { continue }
-        $key = Get-Item -Path $src.Path
-        foreach ($n in $key.GetValueNames()) {
-            if ([string]::IsNullOrEmpty($n)) { continue }
-            [void]$entries.Add(@{ Name = $n; Raw = $key.GetValue($n, $null, 'DoNotExpandEnvironmentNames'); Kind = $key.GetValueKind($n).ToString()
-                                  RegPath = $src.Path; Source = $src.Label; Disabled = $false; StoreKey = $null; Legacy = $false })
-        }
+    # Active entries: read via Win32 Registry API to preserve raw data, kind and avoid wildcard issues
+    foreach ($src in $script:StartupRunSources) {
+        try {
+            $key = Open-VdRegistryKey -Path $src.Path -Writable $false
+            if (-not $key) { continue }
+            try {
+                foreach ($n in $key.GetValueNames()) {
+                    if ([string]::IsNullOrEmpty($n)) { continue }
+                    try {
+                        $raw = $key.GetValue($n, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                        $kind = $key.GetValueKind($n).ToString()
+                        $tmDisabled = Test-VdStartupApprovedDisabled -ApprovedPath $src.Approved -EntryName $n
+                        $isCritical = ($n -match '^(SecurityHealth|WindowsDefender|MSASCui)' -or "$raw" -match 'SecurityHealthSystray\.exe|Windows Defender')
+                        [void]$entries.Add(@{
+                            Name = $n; Raw = $raw; Kind = $kind; RegPath = $src.Path; Source = $src.Label
+                            Disabled = $false; TaskMgrDisabled = $tmDisabled; Critical = $isCritical
+                            StoreRoot = $src.Store; StoreKey = $null; Legacy = $false
+                        })
+                    } catch { Write-AppLog "Skipped unreadable startup entry '$n': $($_.Exception.Message)" "WARN" }
+                }
+            } finally { $key.Dispose() }
+        } catch { Write-AppLog "Could not read startup source $($src.Path): $($_.Exception.Message)" "WARN" }
     }
 
-    # Disabled entries (v3.4.0+): one subkey per entry remembers where it came from
-    if (Test-Path $script:StartupStoreV2) {
-        foreach ($sub in Get-ChildItem -Path $script:StartupStoreV2) {
-            $entryName = $sub.GetValue("EntryName"); $srcPath = $sub.GetValue("SourcePath")
-            if (-not $entryName -or -not $srcPath) { continue }
-            $label = ($runSources | Where-Object { $_.Path -eq $srcPath } | Select-Object -First 1).Label
-            [void]$entries.Add(@{ Name = $entryName; Raw = $sub.GetValue("Data", $null, 'DoNotExpandEnvironmentNames'); Kind = $sub.GetValueKind("Data").ToString()
-                                  RegPath = $srcPath; Source = $(if ($label) { $label } else { $srcPath }); Disabled = $true; StoreKey = $sub.PSPath; Legacy = $false })
+    # Disabled entries (v3.4.0+): separate HKCU and HKLM stores; validate SourcePath against allow-list
+    foreach ($storePath in @($script:StartupStoreUserV2, $script:StartupStoreMachineV2)) {
+        if (-not (Test-Path -LiteralPath $storePath)) { continue }
+        foreach ($sub in @(Get-ChildItem -LiteralPath $storePath -ErrorAction SilentlyContinue)) {
+            try {
+                $entryName = $sub.GetValue("EntryName")
+                $srcPath = $sub.GetValue("SourcePath")
+                if ([string]::IsNullOrEmpty($entryName) -or [string]::IsNullOrEmpty($srcPath)) { continue }
+                if ($script:StartupAllowedPaths -notcontains $srcPath) {
+                    Write-AppLog "Ignored disabled startup entry '$entryName' with disallowed origin '$srcPath'." "WARN"
+                    continue
+                }
+                if ($sub.GetValueNames() -notcontains "Data") { continue }
+                $raw = $sub.GetValue("Data", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                $kind = $sub.GetValueKind("Data").ToString()
+                $label = ($script:StartupRunSources | Where-Object { $_.Path -eq $srcPath } | Select-Object -First 1).Label
+                [void]$entries.Add(@{
+                    Name = $entryName; Raw = $raw; Kind = $kind; RegPath = $srcPath
+                    Source = $(if ($label) { $label } else { $srcPath }); Disabled = $true
+                    TaskMgrDisabled = $false; Critical = $false
+                    StoreRoot = $storePath; StoreKey = $sub.PSPath; Legacy = $false
+                })
+            } catch { Write-AppLog "Skipped corrupted startup backup entry '$($sub.PSChildName)': $($_.Exception.Message)" "WARN" }
         }
     }
 
     # Disabled entries written by v3.3.x and earlier (flat values, origin unknown -> HKCU Run)
-    if (Test-Path $script:StartupStoreLegacy) {
-        $lkey = Get-Item -Path $script:StartupStoreLegacy
-        foreach ($n in $lkey.GetValueNames()) {
-            if ([string]::IsNullOrEmpty($n)) { continue }
-            [void]$entries.Add(@{ Name = $n; Raw = $lkey.GetValue($n, $null, 'DoNotExpandEnvironmentNames'); Kind = $lkey.GetValueKind($n).ToString()
-                                  RegPath = $script:StartupStoreLegacy; Source = "HKCU (legacy)"; Disabled = $true; StoreKey = $null; Legacy = $true })
-        }
+    if (Test-Path -LiteralPath $script:StartupStoreLegacy) {
+        try {
+            $lkey = Open-VdRegistryKey -Path $script:StartupStoreLegacy -Writable $false
+            if ($lkey) {
+                try {
+                    foreach ($n in $lkey.GetValueNames()) {
+                        if ([string]::IsNullOrEmpty($n)) { continue }
+                        $raw = $lkey.GetValue($n, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                        $kind = $lkey.GetValueKind($n).ToString()
+                        [void]$entries.Add(@{
+                            Name = $n; Raw = $raw; Kind = $kind; RegPath = $script:StartupStoreLegacy
+                            Source = "HKCU (legacy)"; Disabled = $true; TaskMgrDisabled = $false; Critical = $false
+                            StoreRoot = $script:StartupStoreUserV2; StoreKey = $null; Legacy = $true
+                        })
+                    }
+                } finally { $lkey.Dispose() }
+            }
+        } catch { Write-AppLog "Could not read legacy startup store: $($_.Exception.Message)" "WARN" }
     }
 
     foreach ($entry in $entries) {
-                $prop = $entry.Name
-                $val = "$($entry.Raw)"
-                $card = New-Object System.Windows.Controls.Border
-                $card.Background = (Get-VdBrush "#161B22")
-                $card.BorderBrush = (Get-VdBrush "#21262D")
-                $card.BorderThickness = [System.Windows.Thickness]::new(1)
-                $card.CornerRadius = [System.Windows.CornerRadius]::new(6)
-                $card.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
-                $card.Margin = [System.Windows.Thickness]::new(0, 3, 0, 3)
+        $prop = $entry.Name
+        $val = "$($entry.Raw)"
+        $card = New-Object System.Windows.Controls.Border
+        $card.Background = (Get-VdBrush "#161B22")
+        $card.BorderBrush = (Get-VdBrush "#21262D")
+        $card.BorderThickness = [System.Windows.Thickness]::new(1)
+        $card.CornerRadius = [System.Windows.CornerRadius]::new(6)
+        $card.Padding = [System.Windows.Thickness]::new(10, 8, 10, 8)
+        $card.Margin = [System.Windows.Thickness]::new(0, 3, 0, 3)
 
-                $grid = New-Object System.Windows.Controls.Grid
-                $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = [System.Windows.GridLength]::Auto
-                $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)
-                $c2 = New-Object System.Windows.Controls.ColumnDefinition; $c2.Width = [System.Windows.GridLength]::Auto
-                $grid.ColumnDefinitions.Add($c0); $grid.ColumnDefinitions.Add($c1); $grid.ColumnDefinitions.Add($c2)
+        $grid = New-Object System.Windows.Controls.Grid
+        $c0 = New-Object System.Windows.Controls.ColumnDefinition; $c0.Width = [System.Windows.GridLength]::Auto
+        $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = [System.Windows.GridLength]::new(1, [System.Windows.GridUnitType]::Star)
+        $c2 = New-Object System.Windows.Controls.ColumnDefinition; $c2.Width = [System.Windows.GridLength]::Auto
+        $grid.ColumnDefinitions.Add($c0); $grid.ColumnDefinitions.Add($c1); $grid.ColumnDefinitions.Add($c2)
 
-                $cb = New-Object System.Windows.Controls.CheckBox
-                $cb.VerticalAlignment = "Center"
-                $cb.Margin = [System.Windows.Thickness]::new(0, 0, 10, 0)
-                [System.Windows.Controls.Grid]::SetColumn($cb, 0)
-                [void]$grid.Children.Add($cb)
+        $cb = New-Object System.Windows.Controls.CheckBox
+        $cb.VerticalAlignment = "Center"
+        $cb.Margin = [System.Windows.Thickness]::new(0, 0, 10, 0)
+        [System.Windows.Controls.Grid]::SetColumn($cb, 0)
+        [void]$grid.Children.Add($cb)
 
-                $infoStack = New-Object System.Windows.Controls.StackPanel
-                $lblN = New-Object System.Windows.Controls.TextBlock
-                $lblN.Text = "$prop  ($($entry.Source))"
-                $lblN.FontWeight = "Bold"
-                $lblN.Foreground = (Get-VdBrush "#E6EDF3")
-                $lblN.FontSize = 12.5
+        $infoStack = New-Object System.Windows.Controls.StackPanel
+        $lblN = New-Object System.Windows.Controls.TextBlock
+        $warnTag = if ($entry.Critical) { "  [SECURITY / SYSTEM]" } else { "" }
+        $lblN.Text = "$prop  ($($entry.Source))$warnTag"
+        $lblN.FontWeight = "Bold"
+        $lblN.Foreground = if ($entry.Critical) { Get-VdBrush "#D29922" } else { Get-VdBrush "#E6EDF3" }
+        $lblN.FontSize = 12.5
 
-                $lblC = New-Object System.Windows.Controls.TextBlock
-                $lblC.Text = $val
-                $lblC.Foreground = (Get-VdBrush "#8B949E")
-                $lblC.FontSize = 10.5
-                $lblC.TextTrimming = "CharacterEllipsis"
+        $lblC = New-Object System.Windows.Controls.TextBlock
+        $lblC.Text = $val
+        $lblC.ToolTip = "$($entry.RegPath)\$prop`n$val"
+        $lblC.Foreground = (Get-VdBrush "#8B949E")
+        $lblC.FontSize = 10.5
+        $lblC.TextTrimming = "CharacterEllipsis"
 
-                [void]$infoStack.Children.Add($lblN)
-                [void]$infoStack.Children.Add($lblC)
-                [System.Windows.Controls.Grid]::SetColumn($infoStack, 1)
-                [void]$grid.Children.Add($infoStack)
+        [void]$infoStack.Children.Add($lblN)
+        [void]$infoStack.Children.Add($lblC)
+        [System.Windows.Controls.Grid]::SetColumn($infoStack, 1)
+        [void]$grid.Children.Add($infoStack)
 
-                $statusBorder = New-Object System.Windows.Controls.Border
-                $statusBorder.CornerRadius = [System.Windows.CornerRadius]::new(4)
-                $statusBorder.Padding = [System.Windows.Thickness]::new(6, 2, 6, 2)
-                $statusBorder.VerticalAlignment = "Center"
-                $statusText = New-Object System.Windows.Controls.TextBlock
-                $statusText.FontSize = 10
-                $statusText.FontWeight = "Bold"
+        $statusBorder = New-Object System.Windows.Controls.Border
+        $statusBorder.CornerRadius = [System.Windows.CornerRadius]::new(4)
+        $statusBorder.Padding = [System.Windows.Thickness]::new(6, 2, 6, 2)
+        $statusBorder.VerticalAlignment = "Center"
+        $statusText = New-Object System.Windows.Controls.TextBlock
+        $statusText.FontSize = 10
+        $statusText.FontWeight = "Bold"
 
-                if ($entry.Disabled) {
-                    $statusBorder.Background = (Get-VdBrush "#3D1F24")
-                    $statusText.Text = "DISABLED"
-                    $statusText.Foreground = (Get-VdBrush "#F85149")
-                } else {
-                    $statusBorder.Background = (Get-VdBrush "#1F3D2A")
-                    $statusText.Text = "ENABLED"
-                    $statusText.Foreground = (Get-VdBrush "#3FB950")
-                }
-                $statusBorder.Child = $statusText
-                [System.Windows.Controls.Grid]::SetColumn($statusBorder, 2)
-                [void]$grid.Children.Add($statusBorder)
+        if ($entry.Disabled) {
+            $statusBorder.Background = (Get-VdBrush "#3D1F24")
+            $statusText.Text = "DISABLED"
+            $statusText.Foreground = (Get-VdBrush "#F85149")
+        } elseif ($entry.TaskMgrDisabled) {
+            $statusBorder.Background = (Get-VdBrush "#3B2E14")
+            $statusText.Text = "DISABLED (TASK MGR)"
+            $statusText.Foreground = (Get-VdBrush "#D29922")
+        } else {
+            $statusBorder.Background = (Get-VdBrush "#1F3D2A")
+            $statusText.Text = "ENABLED"
+            $statusText.Foreground = (Get-VdBrush "#3FB950")
+        }
+        $statusBorder.Child = $statusText
+        [System.Windows.Controls.Grid]::SetColumn($statusBorder, 2)
+        [void]$grid.Children.Add($statusBorder)
 
-                $card.Child = $grid
-                [void]$startupContainer.Children.Add($card)
-                [void]$script:StartupItemsList.Add(@{ Check = $cb; Name = $prop; Raw = $entry.Raw; Kind = $entry.Kind; RegPath = $entry.RegPath
-                                                      Disabled = $entry.Disabled; StoreKey = $entry.StoreKey; Legacy = $entry.Legacy })
+        $card.Child = $grid
+        [void]$startupContainer.Children.Add($card)
+        [void]$script:StartupItemsList.Add(@{
+            Check = $cb; Name = $prop; Raw = $entry.Raw; Kind = $entry.Kind; RegPath = $entry.RegPath
+            Disabled = $entry.Disabled; Critical = $entry.Critical; StoreRoot = $entry.StoreRoot
+            StoreKey = $entry.StoreKey; Legacy = $entry.Legacy
+        })
     }
     Write-AppLog "Found $($script:StartupItemsList.Count) startup programs." "SUCCESS"
 }
@@ -3290,26 +3857,34 @@ if ($btnDisableStartup) {
     $btnDisableStartup.Add_Click({
         $targets = @($script:StartupItemsList | Where-Object { $_.Check.IsChecked -and -not $_.Disabled })
         if ($targets.Count -eq 0) { [System.Windows.MessageBox]::Show("No enabled startup items selected.", "Info", "OK", "Information"); return }
-        $res = [System.Windows.MessageBox]::Show("Disable $($targets.Count) startup item(s)?`n`nThey are moved to HKCU\Software\VDOWNS\DisabledStartupV2 together with their original location and type, and can be re-enabled at any time.", "Disable Startup Items", "YesNo", "Question")
+        $critNames = @($targets | Where-Object { $_.Critical } | ForEach-Object { $_.Name })
+        $critWarn = if ($critNames.Count -gt 0) { "`n`nWARNING: Selection includes Windows security/system items: $($critNames -join ', ')." } else { "" }
+        $res = [System.Windows.MessageBox]::Show("Disable $($targets.Count) startup item(s)?`n`nOriginals and types are preserved in the VDOWNS DisabledStartupV2 store (HKCU for user entries, HKLM for machine entries) and can be re-enabled at any time.$critWarn", "Disable Startup Items", "YesNo", $(if ($critNames.Count -gt 0) { "Warning" } else { "Question" }))
         if ($res -ne [System.Windows.MessageBoxResult]::Yes) { return }
 
         $count = 0
         foreach ($item in $targets) {
-            $dst = Join-Path $script:StartupStoreV2 ([guid]::NewGuid().ToString("N"))
+            if ($script:StartupAllowedPaths -notcontains $item.RegPath) {
+                Write-AppLog "Refused to disable '$($item.Name)': disallowed source '$($item.RegPath)'." "ERROR"
+                continue
+            }
+            $storeRoot = if ($item.StoreRoot) { $item.StoreRoot } else { $script:StartupStoreUserV2 }
+            $dst = Join-Path $storeRoot ([guid]::NewGuid().ToString("N"))
             try {
                 New-Item -Path $dst -Force -ErrorAction Stop | Out-Null
-                New-ItemProperty -Path $dst -Name "EntryName" -Value $item.Name -PropertyType String -Force -ErrorAction Stop | Out-Null
-                New-ItemProperty -Path $dst -Name "SourcePath" -Value $item.RegPath -PropertyType String -Force -ErrorAction Stop | Out-Null
-                New-ItemProperty -Path $dst -Name "Data" -Value $item.Raw -PropertyType $item.Kind -Force -ErrorAction Stop | Out-Null
-                # Only remove the original once the backup copy is safely written
-                Remove-ItemProperty -LiteralPath $item.RegPath -Name $item.Name -Force -ErrorAction Stop
+                Set-VdRegistryValue -Path $dst -Name "EntryName" -Value $item.Name -Kind "String"
+                Set-VdRegistryValue -Path $dst -Name "SourcePath" -Value $item.RegPath -Kind "String"
+                Set-VdRegistryValue -Path $dst -Name "Data" -Value $item.Raw -Kind $item.Kind
+                # Only remove the original once the backup copy is safely written (wildcard-safe Win32 DeleteValue)
+                Remove-VdRegistryValue -Path $item.RegPath -Name $item.Name
                 $count++
             } catch {
-                Remove-Item -Path $dst -Recurse -Force -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $dst -Recurse -Force -ErrorAction SilentlyContinue
                 Write-AppLog "Could not disable '$($item.Name)': $($_.Exception.Message)" "ERROR"
             }
         }
-        Write-AppLog "Disabled $count startup program(s); originals preserved in the VDOWNS store." "SUCCESS"
+        $lvl = if ($count -gt 0) { "SUCCESS" } else { "WARN" }
+        Write-AppLog "Disabled $count of $($targets.Count) startup program(s); originals preserved in the VDOWNS store." $lvl
         Update-StartupList
     })
 }
@@ -3317,19 +3892,28 @@ if ($btnDisableStartup) {
 if ($btnEnableStartup) {
     $btnEnableStartup.Add_Click({
         $hkcuRun = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        $targets = @($script:StartupItemsList | Where-Object { $_.Check.IsChecked -and $_.Disabled })
+        if ($targets.Count -eq 0) { [System.Windows.MessageBox]::Show("No disabled startup items selected.", "Info", "OK", "Information"); return }
         $count = 0
-        foreach ($item in @($script:StartupItemsList | Where-Object { $_.Check.IsChecked -and $_.Disabled })) {
+        foreach ($item in $targets) {
             try {
                 # Legacy entries never recorded their origin; HKCU Run is the safest place for them
                 $dest = if ($item.Legacy) { $hkcuRun } else { $item.RegPath }
-                if (-not (Test-Path $dest)) { New-Item -Path $dest -Force -ErrorAction Stop | Out-Null }
-                if ((Get-Item -Path $dest).GetValueNames() -contains $item.Name) {
-                    Write-AppLog "Skipped '$($item.Name)': an active entry with the same name already exists." "WARN"
+                if ($script:StartupAllowedPaths -notcontains $dest) {
+                    Write-AppLog "Blocked re-enable of '$($item.Name)': disallowed destination '$dest'." "ERROR"
                     continue
                 }
-                New-ItemProperty -Path $dest -Name $item.Name -Value $item.Raw -PropertyType $item.Kind -Force -ErrorAction Stop | Out-Null
+                $destKey = Open-VdRegistryKey -Path $dest -Writable $true -Create $true
+                try {
+                    if ($destKey.GetValueNames() -contains $item.Name) {
+                        Write-AppLog "Skipped '$($item.Name)': an active entry with the same name already exists." "WARN"
+                        continue
+                    }
+                } finally { if ($destKey) { $destKey.Dispose() } }
+
+                Set-VdRegistryValue -Path $dest -Name $item.Name -Value $item.Raw -Kind $item.Kind
                 if ($item.Legacy) {
-                    Remove-ItemProperty -LiteralPath $script:StartupStoreLegacy -Name $item.Name -Force -ErrorAction SilentlyContinue
+                    Remove-VdRegistryValue -Path $script:StartupStoreLegacy -Name $item.Name
                 } else {
                     Remove-Item -LiteralPath $item.StoreKey -Recurse -Force -ErrorAction SilentlyContinue
                 }
@@ -3338,11 +3922,11 @@ if ($btnEnableStartup) {
                 Write-AppLog "Could not re-enable '$($item.Name)': $($_.Exception.Message)" "ERROR"
             }
         }
-        Write-AppLog "Re-enabled $count startup program(s) at their original location." "SUCCESS"
+        $lvl = if ($count -gt 0) { "SUCCESS" } else { "WARN" }
+        Write-AppLog "Re-enabled $count of $($targets.Count) startup program(s) at their original location." $lvl
         Update-StartupList
     })
 }
-
 # =============================================================================
 # 13E. ADD CUSTOM APPLICATION DIALOG
 # =============================================================================
@@ -3351,7 +3935,7 @@ if ($btnAddCustomApp) {
         $dlg = New-Object System.Windows.Window
         $dlg.Title = "Add Custom Software to Catalog"
         $dlg.Width = 480
-        $dlg.Height = 440
+        $dlg.Height = 500
         $dlg.Background = (Get-VdBrush "#0D1117")
         $dlg.Foreground = (Get-VdBrush "#E6EDF3")
         $dlg.WindowStartupLocation = "CenterOwner"
@@ -3369,16 +3953,22 @@ if ($btnAddCustomApp) {
         $t.Margin = [System.Windows.Thickness]::new(0, 0, 0, 15)
         [void]$mainStack.Children.Add($t)
 
-        $lbl1 = New-Object System.Windows.Controls.TextBlock; $lbl1.Text = "Application Name (e.g. Spotify)"; $lbl1.FontSize = 12; $lbl1.Foreground = (Get-VdBrush "#8B949E"); $lbl1.Margin = [System.Windows.Thickness]::new(0, 0, 0, 4)
+        $lbl1 = New-Object System.Windows.Controls.TextBlock; $lbl1.Text = "Application Name (e.g. Tailscale)"; $lbl1.FontSize = 12; $lbl1.Foreground = (Get-VdBrush "#8B949E"); $lbl1.Margin = [System.Windows.Thickness]::new(0, 0, 0, 4)
         $txtName = New-Object System.Windows.Controls.TextBox; $txtName.Background = (Get-VdBrush "#161B22"); $txtName.Foreground = (Get-VdBrush "#E6EDF3"); $txtName.BorderBrush = (Get-VdBrush "#30363D"); $txtName.Padding = [System.Windows.Thickness]::new(8, 6, 8, 6); $txtName.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
         [void]$mainStack.Children.Add($lbl1); [void]$mainStack.Children.Add($txtName)
 
-        $lbl2 = New-Object System.Windows.Controls.TextBlock; $lbl2.Text = "Winget Package ID (e.g. Spotify.Spotify)"; $lbl2.FontSize = 12; $lbl2.Foreground = (Get-VdBrush "#8B949E"); $lbl2.Margin = [System.Windows.Thickness]::new(0, 0, 0, 4)
+        $lbl2 = New-Object System.Windows.Controls.TextBlock; $lbl2.Text = "Winget Package ID (e.g. Tailscale.Tailscale)"; $lbl2.FontSize = 12; $lbl2.Foreground = (Get-VdBrush "#8B949E"); $lbl2.Margin = [System.Windows.Thickness]::new(0, 0, 0, 4)
         $txtId = New-Object System.Windows.Controls.TextBox; $txtId.Background = (Get-VdBrush "#161B22"); $txtId.Foreground = (Get-VdBrush "#E6EDF3"); $txtId.BorderBrush = (Get-VdBrush "#30363D"); $txtId.Padding = [System.Windows.Thickness]::new(8, 6, 8, 6); $txtId.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
         [void]$mainStack.Children.Add($lbl2); [void]$mainStack.Children.Add($txtId)
 
+        $lblDesc = New-Object System.Windows.Controls.TextBlock; $lblDesc.Text = "Short Description (Optional)"; $lblDesc.FontSize = 12; $lblDesc.Foreground = (Get-VdBrush "#8B949E"); $lblDesc.Margin = [System.Windows.Thickness]::new(0, 0, 0, 4)
+        $txtDesc = New-Object System.Windows.Controls.TextBox; $txtDesc.Background = (Get-VdBrush "#161B22"); $txtDesc.Foreground = (Get-VdBrush "#E6EDF3"); $txtDesc.BorderBrush = (Get-VdBrush "#30363D"); $txtDesc.Padding = [System.Windows.Thickness]::new(8, 6, 8, 6); $txtDesc.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
+        [void]$mainStack.Children.Add($lblDesc); [void]$mainStack.Children.Add($txtDesc)
+
         $lbl3 = New-Object System.Windows.Controls.TextBlock; $lbl3.Text = "Category"; $lbl3.FontSize = 12; $lbl3.Foreground = (Get-VdBrush "#8B949E"); $lbl3.Margin = [System.Windows.Thickness]::new(0, 0, 0, 4)
-        $cbCat = New-Object System.Windows.Controls.ComboBox; $cbCat.Background = (Get-VdBrush "#161B22"); $cbCat.Foreground = (Get-VdBrush "#E6EDF3"); $cbCat.Padding = [System.Windows.Thickness]::new(8, 6, 8, 6); $cbCat.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
+        $cbCat = New-Object System.Windows.Controls.ComboBox; $cbCat.Background = (Get-VdBrush "#161B22"); $cbCat.Foreground = (Get-VdBrush "#E6EDF3"); $cbCat.Height = 34; $cbCat.Margin = [System.Windows.Thickness]::new(0, 0, 0, 10)
+        $comboStyle = try { $window.FindResource("DarkComboBox") } catch { $null }
+        if ($comboStyle) { $cbCat.Style = $comboStyle }
         $catNames = @($script:CatalogCategories)
         if ($catNames.Count -eq 0) { $catNames = @(($script:DefaultAppsJson | ConvertFrom-Json).PSObject.Properties.Name) }
         foreach ($catName in $catNames) { [void]$cbCat.Items.Add($catName) }
@@ -3409,6 +3999,7 @@ if ($btnAddCustomApp) {
         $btnSave.Add_Click({
             $nameVal = $txtName.Text.Trim()
             $idVal = $txtId.Text.Trim()
+            $descVal = $txtDesc.Text.Trim()
             $catVal = $cbCat.SelectedItem
             $urlVal = $txtUrl.Text.Trim()
 
@@ -3417,13 +4008,13 @@ if ($btnAddCustomApp) {
                 return
             }
 
-            if ($idVal -notmatch '^[a-zA-Z0-9_\-\.\+]+$') {
-                [System.Windows.MessageBox]::Show("Winget ID contains invalid characters. Use letters, digits, dot, hyphen, underscore or plus (e.g. Vendor.App).", "Invalid ID", "OK", "Warning")
+            if (-not (Test-VdWingetPackageId $idVal)) {
+                [System.Windows.MessageBox]::Show("Invalid Winget ID. Use Publisher.Package format (e.g. Vendor.App) or a 12-character Store ID.", "Invalid ID", "OK", "Warning")
                 return
             }
 
-            if (-not [string]::IsNullOrWhiteSpace($urlVal) -and $urlVal -notmatch '^https?://[^\s"]+$') {
-                [System.Windows.MessageBox]::Show("The URL must start with http:// or https://.", "Invalid URL", "OK", "Warning")
+            if (-not [string]::IsNullOrWhiteSpace($urlVal) -and -not (Test-VdHttpUrl $urlVal)) {
+                [System.Windows.MessageBox]::Show("The URL must be a valid http:// or https:// address.", "Invalid URL", "OK", "Warning")
                 return
             }
 
@@ -3432,31 +4023,48 @@ if ($btnAddCustomApp) {
                 return
             }
 
-            try {
-                $jPath = Join-Path $ScriptPath "apps.json"
-                $catalog = if (Test-Path $jPath) { Get-Content -Path $jPath -Raw -Encoding UTF8 | ConvertFrom-Json } else { $script:DefaultAppsJson | ConvertFrom-Json }
-                $newObj = @{ Name = $nameVal; Id = $idVal; Desc = $idVal }
-                if (![string]::IsNullOrWhiteSpace($urlVal)) { $newObj["Url"] = $urlVal }
+            $dup = $script:InstallList | Where-Object { "$($_.Id)".Equals($idVal, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            if ($dup) {
+                [System.Windows.MessageBox]::Show("Package ID '$idVal' is already in the catalog as '$($dup.Name)' ($($dup.Category)).", "Duplicate Entry", "OK", "Warning")
+                return
+            }
 
-                if ($catalog.PSObject.Properties.Name -contains $catVal) {
-                    $catalog.$catVal = @($catalog.$catVal) + $newObj
+            try {
+                $customDir = Split-Path $script:CustomAppsFile -Parent
+                if (-not (Test-Path -LiteralPath $customDir)) { New-Item -ItemType Directory -Path $customDir -Force -ErrorAction Stop | Out-Null }
+                $customCatalog = if (Test-Path -LiteralPath $script:CustomAppsFile) {
+                    Get-Content -LiteralPath $script:CustomAppsFile -Raw -Encoding UTF8 | ConvertFrom-Json
                 } else {
-                    $catalog | Add-Member -MemberType NoteProperty -Name $catVal -Value @($newObj)
+                    [pscustomobject]@{}
                 }
 
-                $catalog | ConvertTo-Json -Depth 5 | Set-Content -Path $jPath -Encoding UTF8 -Force
-                Write-AppLog "Custom app '$nameVal' ($idVal) added to $catVal and saved to apps.json." "SUCCESS"
+                $newObj = [ordered]@{ Name = $nameVal; Id = $idVal; Desc = $(if ($descVal) { $descVal } else { $idVal }) }
+                if (-not [string]::IsNullOrWhiteSpace($urlVal)) { $newObj["Url"] = $urlVal }
+
+                if ($customCatalog.PSObject.Properties.Name -contains $catVal) {
+                    $customCatalog.$catVal = @($customCatalog.$catVal) + $newObj
+                } else {
+                    $customCatalog | Add-Member -MemberType NoteProperty -Name $catVal -Value @($newObj)
+                }
+
+                # Atomic write via temp file to avoid corrupting custom-apps.json
+                $tmpPath = "$($script:CustomAppsFile).tmp"
+                $customCatalog | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $tmpPath -Encoding UTF8 -Force -ErrorAction Stop
+                Move-Item -LiteralPath $tmpPath -Destination $script:CustomAppsFile -Force -ErrorAction Stop
+
+                Write-AppLog "Custom app '$nameVal' ($idVal) added to $catVal and saved to $($script:CustomAppsFile)." "SUCCESS"
+                Initialize-AppCatalog
                 $dlg.Close()
-                [System.Windows.MessageBox]::Show("Application '$nameVal' added successfully!`nRestart or re-open App Center to view updated list.", "App Added", "OK", "Information")
+                [System.Windows.MessageBox]::Show("Application '$nameVal' added to $catVal and loaded in App Center.", "App Added", "OK", "Information")
             } catch {
                 Write-AppLog "Failed to save custom app: $($_.Exception.Message)" "ERROR"
+                [System.Windows.MessageBox]::Show("Could not save custom application:`n$($_.Exception.Message)", "Save Failed", "OK", "Error")
             }
         })
 
         $dlg.ShowDialog() | Out-Null
     })
 }
-
 # =============================================================================
 # 13F. WINDOWS UPDATE DEFERRAL CONTROLS
 # =============================================================================
